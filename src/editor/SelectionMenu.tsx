@@ -1,37 +1,40 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { aiTransform, TransformAction } from "../lib/tauri";
 import { installSelectionMenuEvents } from "./selectionMenuEvents";
 import { useUi } from "../lib/ui";
 
-type Anchor = { x: number; y: number };
+type SelRect = { left: number; top: number; width: number; height: number };
 
 interface ActiveSel {
   host: HTMLElement;
   range: Range;
   text: string;
-  anchor: Anchor;
+  rect: SelRect;
   lang: string;
 }
 
-const ACTIONS: { action: TransformAction; label: string; replaces: boolean }[] = [
-  { action: "rephrase", label: "Rephrase", replaces: true },
-  { action: "grammar", label: "Fix grammar", replaces: true },
-  { action: "shorten", label: "Make shorter", replaces: true },
-  { action: "expand", label: "Make longer", replaces: true },
-  { action: "formal", label: "Formal tone", replaces: true },
-  { action: "casual", label: "Casual tone", replaces: true },
-  { action: "simplify", label: "Simplify", replaces: true },
-  { action: "caption", label: "Make caption", replaces: true },
-  { action: "define", label: "Meaning / define", replaces: false },
-  { action: "translate_en", label: "Translate → English", replaces: true },
-  { action: "translate_ur", label: "Translate → Urdu", replaces: true },
+const ACTIONS: {
+  action: TransformAction;
+  label: string;
+  title: string;
+  replaces: boolean;
+}[] = [
+  { action: "rephrase", label: "Rephrase", title: "Rephrase selection", replaces: true },
+{ action: "grammar", label: "Grammar", title: "Fix grammar", replaces: true },
+{ action: "shorten", label: "Shorter", title: "Make shorter", replaces: true },
+{ action: "expand", label: "Longer", title: "Make longer", replaces: true },
+{ action: "formal", label: "Formal", title: "Formal tone", replaces: true },
+{ action: "casual", label: "Casual", title: "Casual tone", replaces: true },
+{ action: "simplify", label: "Simplify", title: "Simplify text", replaces: true },
+{ action: "caption", label: "Caption", title: "Make caption", replaces: true },
+{ action: "define", label: "Define", title: "Meaning / define", replaces: false },
+{ action: "translate_en", label: "→ EN", title: "Translate → English", replaces: true },
+{ action: "translate_ur", label: "→ UR", title: "Translate → Urdu", replaces: true },
 ];
 
 /**
- * Floating AI menu shown when text is selected inside a frame editor — and on
- * right-click (which replaces the browser's default menu). Offers quick AI
- * actions plus a custom prompt; results replace the selected text (or show a
- * read-only result for "define").
+ * Compact horizontal floating AI toolbar shown on right-click over selected text.
+ * Anchors above the Canvas/DOM selection rect and flips below if near the top edge.
  */
 export function SelectionMenu() {
   const [sel, setSel] = useState<ActiveSel | null>(null);
@@ -40,45 +43,111 @@ export function SelectionMenu() {
   const [error, setError] = useState<string | null>(null);
   const [custom, setCustom] = useState("");
   const [showCustom, setShowCustom] = useState(false);
+  const [cardSize, setCardSize] = useState({ width: 520, height: 42 });
+
   const dismissRef = useRef<() => void>(() => {});
   const cardRef = useRef<HTMLDivElement>(null);
   const setUpgradeOpen = useUi((s) => s.setUpgradeOpen);
 
-  // Capture the current selection inside an editor as an ActiveSel.
+  // Capture the current selection inside `.text-frame-edit`, preferring CanvasRichEditor's rect.
   function captureSelection(): ActiveSel | null {
     const s = window.getSelection();
     if (!s || s.rangeCount === 0 || s.isCollapsed) return null;
     const range = s.getRangeAt(0);
-    const host = (range.commonAncestorContainer as HTMLElement).parentElement?.closest?.(
+    const host =
+    (range.commonAncestorContainer as HTMLElement).parentElement?.closest?.(
       ".text-frame-edit"
     ) ||
-      (range.commonAncestorContainer as HTMLElement).closest?.(".text-frame-edit");
+    (range.commonAncestorContainer as HTMLElement).closest?.(".text-frame-edit");
     if (!host || host.getAttribute("contenteditable") !== "true") return null;
+
     const text = s.toString().trim();
     if (!text) return null;
+
     const canvasHost = host as HTMLElement & {
       __canvasSelectionRect?: () => DOMRect | null;
     };
-    const rect = canvasHost.__canvasSelectionRect?.() ?? range.getBoundingClientRect();
+    const domRect =
+    canvasHost.__canvasSelectionRect?.() ?? range.getBoundingClientRect();
+
     const lang = (host as HTMLElement).getAttribute("lang") || "ur";
-    return { host: host as HTMLElement, range: range.cloneRange(), text, anchor: { x: rect.left + rect.width / 2, y: rect.top }, lang };
+    return {
+      host: host as HTMLElement,
+      range: range.cloneRange(),
+      text,
+      rect: {
+        left: domRect.left,
+        top: domRect.top,
+        width: domRect.width,
+        height: domRect.height,
+      },
+      lang,
+    };
   }
 
   useEffect(() => {
     const events = installSelectionMenuEvents({
       capture: captureSelection,
       card: () => cardRef.current,
-      close: () => setSel(null),
-      open: (captured, contextEvent) => {
-        setSel(contextEvent ? { ...captured, anchor: { x: contextEvent.clientX, y: contextEvent.clientY } } : captured);
-        setResult(null);
-        setError(null);
-        setShowCustom(false);
-      },
+                                              close: () => setSel(null),
+                                              open: (captured, contextEvent) => {
+                                                // Anchor to the selection rect so the horizontal bar sits above the text;
+                                                // fall back to pointer coordinates only if no valid rect is available.
+                                                const hasValidRect =
+                                                captured.rect.width > 0 || captured.rect.height > 0;
+                                                const rect =
+                                                !hasValidRect && contextEvent
+                                                ? {
+                                                  left: contextEvent.clientX,
+                                                  top: contextEvent.clientY,
+                                                  width: 0,
+                                                  height: 0,
+                                                }
+                                                : captured.rect;
+
+                                                setSel({ ...captured, rect });
+                                                setResult(null);
+                                                setError(null);
+                                                setShowCustom(false);
+                                              },
     });
     dismissRef.current = events.dismiss;
     return events.dispose;
   }, []);
+
+  // Measure toolbar width & height dynamically for accurate above-selection placement
+  useLayoutEffect(() => {
+    const el = cardRef.current;
+    if (!el || !sel) return;
+
+    const measure = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        setCardSize((prev) =>
+        Math.abs(prev.width - r.width) < 1 && Math.abs(prev.height - r.height) < 1
+        ? prev
+        : { width: r.width, height: r.height }
+        );
+      }
+    };
+
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    window.addEventListener("resize", measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [sel, result, showCustom, error]);
+
+  // Dismiss on scroll so the floating bar never drifts away from the selection
+  useEffect(() => {
+    if (!sel) return;
+    const onScroll = () => dismissRef.current();
+    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    return () => window.removeEventListener("scroll", onScroll, { capture: true });
+  }, [sel]);
 
   async function run(action: TransformAction, replaces: boolean, instruction?: string) {
     if (!sel) return;
@@ -86,12 +155,17 @@ export function SelectionMenu() {
     setError(null);
     setResult(null);
     try {
-      const res = await aiTransform({ text: sel.text, action, instruction, lang: sel.lang });
+      const res = await aiTransform({
+        text: sel.text,
+        action,
+        instruction,
+        lang: sel.lang,
+      });
       if (replaces) {
         applyToSelection(sel.range, res.output);
         setSel(null);
       } else {
-        setResult(res.output); // e.g. "define" — show, don't replace
+        setResult(res.output);
       }
     } catch (e) {
       const msg = String(e);
@@ -104,97 +178,136 @@ export function SelectionMenu() {
 
   if (!sel) return null;
 
-  // Position the card near the selection, clamped to the viewport.
-  const left = Math.min(Math.max(sel.anchor.x - 130, 8), window.innerWidth - 280);
-  const top = Math.min(sel.anchor.y + 8, window.innerHeight - 360);
+  // Position ABOVE the selection rect; flip below if there isn't enough room above
+  const anchorX = sel.rect.left + sel.rect.width / 2;
+  let top = sel.rect.top - cardSize.height - 10;
+  if (top < 8) {
+    top = sel.rect.top + sel.rect.height + 10;
+  }
+  top = Math.min(Math.max(top, 8), Math.max(8, window.innerHeight - cardSize.height - 8));
+
+  const left = Math.min(
+    Math.max(anchorX - cardSize.width / 2, 8),
+                        Math.max(8, window.innerWidth - cardSize.width - 8)
+  );
 
   return (
     <div
-      ref={cardRef}
-      className="fixed z-[60] w-[260px] rounded-xl border border-line bg-surface p-1.5 shadow-harfsaz"
-      style={{ left, top }}
-      dir="ltr"
-      onMouseDown={(e) => e.stopPropagation()}
+    ref={cardRef}
+    dir="ltr"
+    className="fixed z-[60] max-w-[640px] rounded-xl border border-line bg-surface px-2 py-1.5 shadow-harfsaz"
+    style={{ left, top }}
+    onMouseDown={(e) => {
+      // Keep the editor's selection alive while clicking toolbar buttons
+      e.preventDefault();
+      e.stopPropagation();
+    }}
     >
-      <div className="flex items-center justify-between px-1.5 py-1">
-        <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-soft">
-          ✦ AI · {sel.text.length} chars
-        </span>
-        <button aria-label="Close selection actions" className="text-ink-soft hover:text-ink"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => dismissRef.current()}>✕</button>
+    {result !== null ? (
+      <div className="flex flex-row flex-wrap items-center gap-2">
+      <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-soft">
+      ✦ AI
+      </span>
+      <div
+      dir="auto"
+      className="max-h-24 max-w-[360px] overflow-y-auto rounded-md bg-paper-edge px-2 py-1 text-xs text-ink"
+      >
+      {result}
+      </div>
+      <button
+      className="whitespace-nowrap rounded-md border border-line px-2 py-1 text-xs text-ink hover:bg-paper-edge"
+      onClick={() => navigator.clipboard.writeText(result)}
+      >
+      Copy
+      </button>
+      <button
+      className="whitespace-nowrap rounded-md bg-accent px-2 py-1 text-xs text-white hover:bg-accent-deep"
+      onClick={() => {
+        applyToSelection(sel.range, result);
+        setSel(null);
+      }}
+      >
+      Replace
+      </button>
+      <button
+      aria-label="Close selection actions"
+      className="ml-auto rounded-md px-1.5 py-1 text-xs text-ink-soft hover:bg-paper-edge hover:text-ink"
+      onClick={() => dismissRef.current()}
+      >
+      ✕
+      </button>
+      </div>
+    ) : (
+      <div className="flex flex-col gap-1">
+      <div className="flex flex-row flex-wrap items-center gap-1">
+      <span
+      title={`${sel.text.length} characters selected`}
+      className="px-1 text-[11px] font-semibold uppercase tracking-wide text-ink-soft"
+      >
+      ✦
+      </span>
+
+      {ACTIONS.map((a) => (
+        <button
+        key={a.action}
+        title={a.title}
+        disabled={!!busy}
+        onClick={() => run(a.action, a.replaces)}
+        className="whitespace-nowrap rounded-md px-2 py-1 text-xs text-ink transition-colors hover:bg-accent hover:text-white disabled:opacity-50"
+        >
+        {a.label}
+        {busy === a.action ? "…" : ""}
+        </button>
+      ))}
+
+      <button
+      title="Custom AI prompt"
+      onClick={() => setShowCustom((v) => !v)}
+      className="whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium text-accent-deep hover:bg-paper-edge"
+      >
+      ✏️ Custom
+      </button>
+
+      <button
+      aria-label="Close selection actions"
+      title="Close"
+      className="ml-auto whitespace-nowrap rounded-md px-1.5 py-1 text-xs text-ink-soft hover:bg-paper-edge hover:text-ink"
+      onClick={() => dismissRef.current()}
+      >
+      ✕
+      </button>
       </div>
 
-      {result !== null ? (
-        <div className="px-1.5 pb-1.5">
-          <div dir="auto" className="max-h-40 overflow-y-auto rounded-md bg-paper-edge p-2 text-sm text-ink">
-            {result}
-          </div>
-          <div className="mt-1.5 flex justify-end gap-2">
-            <button
-              className="rounded-md border border-line px-2.5 py-1 text-xs hover:bg-paper-edge"
-              onClick={() => navigator.clipboard.writeText(result)}
-            >
-              Copy
-            </button>
-            <button
-              className="rounded-md bg-accent px-2.5 py-1 text-xs text-white hover:bg-accent-deep"
-              onClick={() => { applyToSelection(sel.range, result); setSel(null); }}
-            >
-              Replace
-            </button>
-          </div>
+      {showCustom && (
+        <div className="flex items-center gap-1 border-t border-line pt-1">
+        <input
+        autoFocus
+        value={custom}
+        onMouseDown={(e) => e.stopPropagation()}
+        onChange={(e) => setCustom(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && custom.trim()) {
+            run("custom", true, custom.trim());
+          } else if (e.key === "Escape") {
+            setShowCustom(false);
+          }
+        }}
+        placeholder="Custom: e.g. make it a poem…"
+        className="flex-1 rounded-md border border-line bg-paper px-2 py-1 text-xs outline-none focus:border-accent"
+        />
+        <button
+        disabled={!custom.trim() || !!busy}
+        onClick={() => run("custom", true, custom.trim())}
+        className="whitespace-nowrap rounded-md bg-accent px-2.5 py-1 text-xs text-white disabled:opacity-50"
+        >
+        Go
+        </button>
         </div>
-      ) : (
-        <>
-          <div className="max-h-64 overflow-y-auto">
-            {ACTIONS.map((a) => (
-              <button
-                key={a.action}
-                disabled={!!busy}
-                onClick={() => run(a.action, a.replaces)}
-                className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-sm text-ink hover:bg-accent hover:text-white disabled:opacity-50"
-              >
-                {a.label}
-                {busy === a.action && <span className="text-xs opacity-70">…</span>}
-              </button>
-            ))}
-          </div>
-
-          <div className="mt-1 border-t border-line pt-1">
-            {showCustom ? (
-              <div className="flex items-center gap-1 px-1 pb-1">
-                <input
-                  autoFocus
-                  value={custom}
-                  onChange={(e) => setCustom(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && custom.trim()) run("custom", true, custom.trim());
-                  }}
-                  placeholder="Custom: e.g. make it a poem…"
-                  className="flex-1 rounded-md border border-line px-2 py-1 text-sm outline-none focus:border-accent"
-                />
-                <button
-                  disabled={!custom.trim() || !!busy}
-                  onClick={() => run("custom", true, custom.trim())}
-                  className="rounded-md bg-accent px-2 py-1 text-xs text-white disabled:opacity-50"
-                >
-                  Go
-                </button>
-              </div>
-            ) : (
-              <button
-                onClick={() => setShowCustom(true)}
-                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm font-medium text-accent-deep hover:bg-paper-edge"
-              >
-                ✏️ Custom prompt…
-              </button>
-            )}
-          </div>
-        </>
       )}
+      </div>
+    )}
 
-      {error && <p className="px-2 pb-1 text-xs text-danger">{error}</p>}
+    {error && <p className="mt-1 px-1 text-xs text-danger">{error}</p>}
     </div>
   );
 }
@@ -212,9 +325,7 @@ function applyToSelection(range: Range, text: string) {
   range.collapse(true);
   s.removeAllRanges();
   s.addRange(range);
-  // Notify the editor to persist (its onInput fires on programmatic edits via
-  // dispatching an input event on the host editor).
   const host =
-    (node.parentElement?.closest?.(".text-frame-edit") as HTMLElement) || null;
+  (node.parentElement?.closest?.(".text-frame-edit") as HTMLElement) || null;
   host?.dispatchEvent(new Event("input", { bubbles: true }));
 }
