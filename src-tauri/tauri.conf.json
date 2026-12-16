@@ -28,6 +28,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": ["fonts/*"],
     "category": "Productivity",
     "shortDescription": "AI-native Urdu & RTL desktop publishing",
     "longDescription": "Harfsaz is a modern, AI-native desktop publishing app for Urdu, Arabic, Persian, Pashto, Sindhi and Hebrew — with Nastaliq typesetting, 50+ fonts, and built-in AI writing, proofreading and translation.",
