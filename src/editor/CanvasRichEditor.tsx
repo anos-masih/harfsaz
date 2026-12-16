@@ -1060,6 +1060,30 @@ export function CanvasRichEditor({
                 syncSelectionFromDom();
                 return;
             }
+            // Backspace symmetry: delete a full tab group (4 NBSPs) at once
+            if (e.key === "Backspace" && !e.shiftKey && !isMod) {
+                const sel = window.getSelection();
+                if (sel && sel.rangeCount > 0 && sel.isCollapsed) {
+                    const r = sel.getRangeAt(0);
+                    if (r.startContainer.nodeType === Node.TEXT_NODE) {
+                        const txt = r.startContainer as Text;
+                        const before = txt.data.slice(0, r.startOffset);
+                        if (before.endsWith("\u00A0\u00A0\u00A0\u00A0")) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            txt.deleteData(r.startOffset - 4, 4);
+                            const newPos = r.startOffset - 4;
+                            r.setStart(txt, newPos);
+                            r.setEnd(txt, newPos);
+                            sel.removeAllRanges();
+                            sel.addRange(r);
+                            emit();
+                            syncSelectionFromDom();
+                        }
+                    }
+                }
+                return;
+            }
 
             if (isMod && keyLower === "a") {
                 e.preventDefault();
@@ -1205,7 +1229,7 @@ export function CanvasRichEditor({
 
         const maxLineWidth = Math.max(20, size.width - paddingX * 2);
         const rightEdgeX = size.width - paddingX;
-        const effectiveLineHeight = Math.max(lineHeightMult, 1.7) * baseFontSize;
+        const effectiveLineHeight = Math.max(lineHeightMult, 1.05) * baseFontSize;
 
         const allLines: VisualLine[] = [];
         let currentBaselineY = Math.max(
