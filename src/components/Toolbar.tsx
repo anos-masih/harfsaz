@@ -450,8 +450,15 @@ function MetricInput({ value, onCommit, ...props }: Omit<React.InputHTMLAttribut
   return <input {...props} type="number" value={draft ?? Number(value.toFixed(2))}
   onChange={e => setDraft(e.target.value)}
   onKeyDown={e => {
-    if (e.key === "Enter") e.currentTarget.blur();
-    if (e.key === "Escape") setDraft(null);
+    if (e.key === "Enter") {
+      e.preventDefault();
+      e.stopPropagation();
+      e.currentTarget.blur();
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      setDraft(null);
+    }
   }}
   onBlur={e => {
     const next = e.currentTarget.valueAsNumber;

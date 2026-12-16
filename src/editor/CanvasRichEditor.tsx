@@ -1084,6 +1084,59 @@ export function CanvasRichEditor({
                 }
                 return;
             }
+            // Enter in a list item:
+            // - If item is empty -> exit list (create paragraph after)
+            // - If item has text at cursor end -> create new empty li (browser default)
+            // We intercept ONLY the "exit" case to keep others native.
+            if (e.key === "Enter" && !e.shiftKey && !isMod) {
+                const sel = window.getSelection();
+                if (sel && sel.rangeCount > 0 && sel.isCollapsed) {
+                    const r = sel.getRangeAt(0);
+                    const startNode = r.startContainer;
+                    const startEl =
+                    startNode.nodeType === Node.TEXT_NODE
+                    ? (startNode as Text).parentElement
+                    : (startNode as Element);
+                    const li = startEl?.closest?.("li");
+                    if (li) {
+                        const liText = (li.textContent || "").trim();
+                        if (liText === "") {
+                            e.preventDefault();
+                            e.stopPropagation();
+
+                            const ol = li.parentElement;
+                            const container = ol?.parentElement;
+                            if (!ol || !container) return;
+
+                            // Remove the empty li first
+                            li.remove();
+
+                            // Create an empty paragraph
+                            const div = document.createElement("div");
+                            div.appendChild(document.createElement("br"));
+
+                            // If the list is now empty, replace the whole list with the paragraph
+                            if (ol.children.length === 0) {
+                                container.replaceChild(div, ol);
+                            } else {
+                                // Insert right after the list
+                                container.insertBefore(div, ol.nextSibling);
+                            }
+
+                            // Move the caret into the new paragraph
+                            const newRange = document.createRange();
+                            newRange.setStart(div, 0);
+                            newRange.collapse(true);
+                            sel.removeAllRanges();
+                            sel.addRange(newRange);
+
+                            emit();
+                            syncSelectionFromDom();
+                            return;
+                        }
+                    }
+                }
+            }
 
             if (isMod && keyLower === "a") {
                 e.preventDefault();
