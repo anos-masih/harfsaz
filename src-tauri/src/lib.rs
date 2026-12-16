@@ -254,11 +254,31 @@ pub fn run() {
             local_ai_enabled,
             clear_ai_key,
             get_shaped_glyph_paths,
+            justify_line_with_kashida,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Harfsaz");
 }
 #[tauri::command]
-fn get_shaped_glyph_paths(text: String, _dir: Option<String>) -> Result<Vec<shaper::GlyphPath>, String> {
-    shaper::shape_to_glyph_paths(&text)
+fn get_shaped_glyph_paths(
+    text: String,
+    dir: Option<String>,
+    font_key: Option<String>,
+) -> Result<Vec<shaper::GlyphPath>, String> {
+    let bytes = shaper::load_font_by_key(font_key.as_deref().unwrap_or("noto-nastaliq"))?;
+    shaper::shape_with_font_bytes(&text, dir.as_deref(), &bytes)
+}
+#[tauri::command]
+fn justify_line_with_kashida(
+    text: String,
+    dir: String,
+    font_size: f32,
+    target_width_px: f32,
+    font_key: Option<String>,
+    max_tatweels_per_word: Option<usize>,
+) -> Result<shaper::JustifiedLineResult, String> {
+    shaper::justify_line_kashida(
+        &text, &dir, font_size, target_width_px,
+        font_key.as_deref(), max_tatweels_per_word.unwrap_or(4),
+    )
 }

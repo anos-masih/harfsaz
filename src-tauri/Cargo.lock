@@ -1201,6 +1201,7 @@ dependencies = [
 name = "harfsaz"
 version = "0.1.0"
 dependencies = [
+ "kashida-rs",
  "reqwest 0.12.28",
  "rustybuzz",
  "serde",
@@ -1653,6 +1654,12 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "kashida-rs"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb5f3eab1e5be96cecf51b7f27a4ff422f4be979a20b16c7bd3a4eac51575b67"
 
 [[package]]
 name = "keyboard-types"

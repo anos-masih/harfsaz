@@ -1,4 +1,4 @@
-[package]
+    [package]
 name = "harfsaz"
 version = "0.1.0"
 description = "Harfsaz — the first open-source, AI-native desktop editor for Nastaʿlīq & RTL scripts (Urdu · Persian · Arabic)"
@@ -21,6 +21,7 @@ tauri-plugin-fs = "2"
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+kashida-rs = "0.2.0"
 
 # Nastaliq shaping — rustybuzz is a pure-Rust port of HarfBuzz (no C toolchain needed).
 # It includes the same Nastaliq/Arabic complex-shaping logic HarfBuzz uses.

@@ -1,4 +1,4 @@
-// Document model + UI state for the DTP editor.
+    // Document model + UI state for the DTP editor.
 //
 // A Harfsaz document is pages -> text frames. Frames hold Urdu text. This is the
 // skeleton of a real page-layout model (the InPage-defining feature: text frames
@@ -14,6 +14,7 @@ import type { ShapeKind } from "../editor/shapeGeometry";
 export type { ShapeKind } from "../editor/shapeGeometry";
 
 export interface TextFrame {
+  kashida?: boolean;
   id: string;
   /** What this frame holds. Defaults to "text" for back-compat. */
   kind?: FrameKind;
@@ -202,6 +203,7 @@ function makeFrame(opts?: { fillPage?: boolean }): TextFrame {
     borderColor: "#e3dccf",
     isPageFrame: fill,
     kind: "text",
+    kashida: false,
   };
 }
 
@@ -461,7 +463,7 @@ export const useDoc = create<DocState>((set, get) => {
         const frameChanged = lastEditFrame !== frameId;
         const paused = now - lastEditAt > COALESCE_PAUSE_MS;
         const startsNewWord = endsAtWordBoundary(prevText);
-        const formattingChanged = checkpoint || (nextText === prevText && nextHtml !== prevHtml);
+        const formattingChanged = checkpoint || (nextText === prevText && nextHtml !== prevHtml);const bigChange = Math.abs(nextText.length - prevText.length) > 1;
         const newGroup = formattingChanged || frameChanged || paused || startsNewWord;
 
         // Snapshot to open a new group, OR on the very first edit; else coalesce.

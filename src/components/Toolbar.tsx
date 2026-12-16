@@ -310,7 +310,11 @@ export function Toolbar() {
 
     <Group label="Text direction">
     <Select ariaLabel="Text direction" value={f?.dir ?? "rtl"} disabled={dis}
-    onChange={(dir) => patch({ dir: dir as "rtl" | "ltr" })}
+    onChange={(dir) => {
+      const d = dir as "rtl" | "ltr";
+      if (hasSelection() && applyDirToSelection(d)) return;   // per-paragraph
+      patch({ dir: d });                                       // fallback: frame-wide
+    }}
     options={[{ value: "rtl", label: "← RTL" }, { value: "ltr", label: "LTR →" }]} className="w-[88px]" />
     </Group>
 
@@ -454,4 +458,19 @@ function MetricInput({ value, onCommit, ...props }: Omit<React.InputHTMLAttribut
     setDraft(null);
     if (draft !== null && Number.isFinite(next) && next >= Number(props.min ?? -Infinity) && next <= Number(props.max ?? Infinity)) onCommit(next);
   }} />;
+}
+
+function applyDirToSelection(dir: "rtl" | "ltr"): boolean {
+  const s = window.getSelection();
+  if (!s || s.rangeCount === 0) return false;
+  const range = s.getRangeAt(0);
+  const node = range.commonAncestorContainer;
+  const host = (node instanceof Element ? node : node.parentElement)
+  ?.closest?.(".text-frame-edit") as HTMLElement | null;
+  if (!host || host.getAttribute("contenteditable") !== "true") return false;
+  const blocks = selectedParagraphs(host, range);
+  if (!blocks.length) return false;
+  blocks.forEach((b) => b.setAttribute("dir", dir));
+  host.dispatchEvent(new Event("harfsaz-format", { bubbles: true }));
+  return true;
 }

@@ -1,7 +1,6 @@
 import { useEffect } from "react";
 import { TextFrame, useDoc } from "../lib/store";
 import { SuggestionLayer } from "./SuggestionLayer";
-import { needsRichLayout } from "./paragraphs";
 import { CanvasRichEditor } from "./CanvasRichEditor";
 import { ResizeHandles } from "./ResizeHandles";
 import { useFrameTransform } from "./useFrameTransform";
@@ -11,19 +10,6 @@ import { getLanguage } from "../lib/languages";
 import { useSuggestions } from "../lib/suggestions";
 import { useUi } from "../lib/ui";
 
-/**
- * A single text frame on the page.
- *
- *  - "edit"    : a native RTL <textarea> styled with Noto Nastaliq. A textarea
- *                gives correct RTL caret movement, backspace, and selection for
- *                free — a contenteditable with manual insertion fought the
- *                browser's bidi caret and produced reversed text / dead backspace.
- *  - "preview" : print-grade vector render via the Rust HarfBuzz shaper.
- *
- *  Phonetic ON: as you type Roman letters, the latest *word* is transliterated to
- *  Urdu. We convert per word boundary so the native caret/backspace keep working
- *  and the visual order stays correct.
- */
 export function TextFrameView({ pageId, frame }: { pageId: string; frame: TextFrame }) {
   const selectedFrameId = useDoc((s) => s.selectedFrameId);
   const selectFrame = useDoc((s) => s.selectFrame);
@@ -42,34 +28,20 @@ export function TextFrameView({ pageId, frame }: { pageId: string; frame: TextFr
   const relocate = useSuggestions((s) => s.relocate);
   const { moveProps, startResize } = useFrameTransform(pageId, frame.id);
 
-  // Apply an accepted correction: splice the suggestion into the text, then
-  // re-resolve the remaining suggestions' spans against the new text.
   function applyCorrection(start: number, end: number, suggestion: string) {
     const next = frame.text.slice(0, start) + suggestion + frame.text.slice(end);
     updateFrame(pageId, frame.id, { text: next, html: "" });
     relocate(frame.id, next);
   }
 
-  // Register the @font-face so the edit layer renders this family.
   useEffect(() => {
     ensureAllDocumentFonts(frameFontKeys(frame)).catch(() => {});
   }, [frame.fontKey, frame.html]);
 
-  // Rich editor change: store both the HTML (rich) and plain text (AI/count).
   function handleRichChange(html: string, text: string, checkpoint = false) {
     updateFrame(pageId, frame.id, { html, text }, checkpoint);
   }
 
-  // Computed text style applied to the editor/preview text.
-  // Nastaliq fonts bake ~0.5em of empty space above the glyph ink, so the first
-  // line looks like it floats. Pull the text block UP by that much (scaled to the
-  // font size) so the ink hugs the top of the frame. The top 0.5em that's clipped
-  // is empty font padding, so no glyph is lost.
-  // In edit mode, alignment is per-paragraph (execCommand sets it on each line's
-  // block), so the editor container must NOT force a frame-wide text-align — that
-  // would override per-line alignment and make new lines inherit the wrong align.
-  // In preview mode the frame-level align is the default. RTL means the natural
-  // default is right-aligned without setting text-align.
   const textStyle: React.CSSProperties = {
     textAlign: frame.align,
     fontSize: frame.fontSize,
@@ -84,80 +56,83 @@ export function TextFrameView({ pageId, frame }: { pageId: string; frame: TextFr
     paddingTop: 6,
   };
 
-  // The main page-filling frame is seamless (no border/hover/selection chrome) —
-  // it reads as the page's writing area, not a box floating in white space.
-  // Added layout frames keep their object chrome.
   const isPage = frame.isPageFrame;
 
-  // Image & shape frames render their own content (not the text editor).
   if (frame.kind === "image" || frame.kind === "shape") {
     return (
       <div
-        className={`text-frame${selected ? " selected" : ""}`}
-        style={{
-          left: frame.x,
-          top: frame.y,
-          width: frame.width,
-          height: frame.height,
-          border: frame.kind === "shape" ? "none" : frame.borderWidth
-            ? `${frame.borderWidth}px solid ${frame.borderColor}`
-            : undefined,
-          cursor: "move",
-        }}
-        onMouseDown={() => selectFrame(frame.id)}
-        {...moveProps}
+      className={`text-frame${selected ? " selected" : ""}`}
+      style={{
+        left: frame.x,
+        top: frame.y,
+        width: frame.width,
+        height: frame.height,
+        boxSizing: "border-box",
+        overflow: "hidden",
+        border:
+        frame.kind === "shape"
+        ? "none"
+        : frame.borderWidth
+        ? `${frame.borderWidth}px solid ${frame.borderColor || "#1a1714"}`
+        : undefined,
+        cursor: "move",
+      }}
+      onMouseDown={() => selectFrame(frame.id)}
+      {...moveProps}
       >
-        {frame.kind === "image" ? (
-          frame.src ? (
-            <img
-              src={frame.src}
-              alt=""
-              draggable={false}
-              className="pointer-events-none h-full w-full select-none"
-              style={{ objectFit: frame.fit ?? "cover", borderRadius: 2 }}
-            />
-          ) : (
-            <div className="flex h-full w-full items-center justify-center bg-paper-edge text-xs text-ink-soft">
-              No image
-            </div>
-          )
-        ) : (
-          <Shape
-            kind={frame.shape ?? "rect"}
-            width={frame.width}
-            height={frame.height}
-            fill={frame.fill}
-            borderWidth={frame.borderWidth}
-            borderColor={frame.borderColor}
+      {frame.kind === "image" ? (
+        frame.src ? (
+          <img
+          src={frame.src}
+          alt=""
+          draggable={false}
+          className="pointer-events-none h-full w-full select-none"
+          style={{ objectFit: frame.fit ?? "cover", borderRadius: 2 }}
           />
-        )}
-        {selected && (
-          <>
-            <DeleteButton onClick={() => removeFrame(pageId, frame.id)} />
-            <ResizeHandles startResize={startResize} />
-          </>
-        )}
+        ) : (
+          <div className="flex h-full w-full items-center justify-center bg-paper-edge text-xs text-ink-soft">
+          No image
+          </div>
+        )
+      ) : (
+        <Shape
+        kind={frame.shape ?? "rect"}
+        width={frame.width}
+        height={frame.height}
+        fill={frame.fill}
+        borderWidth={frame.borderWidth}
+        borderColor={frame.borderColor}
+        />
+      )}
+      {selected && (
+        <>
+        <DeleteButton onClick={() => removeFrame(pageId, frame.id)} />
+        <ResizeHandles startResize={startResize} />
+        </>
+      )}
       </div>
     );
   }
 
   return (
     <div
-      className={
-        isPage ? "text-frame text-frame--page" : `text-frame${selected ? " selected" : ""}`
-      }
-      style={{
-        left: frame.x,
-        top: frame.y,
-        width: frame.width,
-        height: frame.height,
-        background: frame.fill,
-        border:
-          !isPage && frame.borderWidth
-            ? `${frame.borderWidth}px solid ${frame.borderColor}`
-            : undefined,
-      }}
-      onMouseDown={() => selectFrame(frame.id)}
+    className={
+      isPage ? "text-frame text-frame--page" : `text-frame${selected ? " selected" : ""}`
+    }
+    style={{
+      left: frame.x,
+      top: frame.y,
+      width: frame.width,
+      height: frame.height,
+      background: frame.fill,
+      boxSizing: "border-box",
+      overflow: "hidden",
+      border:
+      !isPage && frame.borderWidth
+      ? `${frame.borderWidth}px solid ${frame.borderColor}`
+      : undefined,
+    }}
+    onMouseDown={() => selectFrame(frame.id)}
     >
     {mode === "edit" && hasSuggestions ? (
       <SuggestionLayer
@@ -176,43 +151,42 @@ export function TextFrameView({ pageId, frame }: { pageId: string; frame: TextFr
       phonetic={phonetic}
       lang={frame.lang}
       dir={frame.dir}
+      fontKey={frame.fontKey}
+      kashida={frame.kashida}
       phoneticMap={getLanguage(frame.lang).phoneticMap}
       style={textStyle}
       onChange={handleRichChange}
       revision={revision}
       />
-      )}
+    )}
 
-      {/* Move grip + resize handles for selected non-page text frames. The grip
-          lets you drag-move without disturbing text selection inside. */}
-      {selected && !isPage && (
-        <>
-          <span
-            {...moveProps}
-            title="Drag to move"
-            className="harfsaz-chrome absolute -top-3 left-1/2 z-10 h-3 w-8 -translate-x-1/2 cursor-move rounded-t-md bg-accent"
-          />
-          <DeleteButton onClick={() => removeFrame(pageId, frame.id)} />
-          <ResizeHandles startResize={startResize} />
-        </>
-      )}
+    {selected && !isPage && (
+      <>
+      <span
+      {...moveProps}
+      title="Drag to move"
+      className="harfsaz-chrome absolute -top-3 left-1/2 z-10 h-3 w-8 -translate-x-1/2 cursor-move rounded-t-md bg-accent"
+      />
+      <DeleteButton onClick={() => removeFrame(pageId, frame.id)} />
+      <ResizeHandles startResize={startResize} />
+      </>
+    )}
     </div>
   );
 }
 
-/** Small floating × button to delete the selected frame. */
 function DeleteButton({ onClick }: { onClick: () => void }) {
   return (
     <button
-      title="Delete (or press Delete)"
-      onMouseDown={(e) => e.stopPropagation()}
-      onClick={(e) => {
-        e.stopPropagation();
-        onClick();
-      }}
-      className="harfsaz-chrome absolute -right-3 -top-3 z-20 flex h-6 w-6 items-center justify-center rounded-full border border-line bg-surface text-danger shadow-sm hover:bg-danger hover:text-white"
+    title="Delete (or press Delete)"
+    onMouseDown={(e) => e.stopPropagation()}
+    onClick={(e) => {
+      e.stopPropagation();
+      onClick();
+    }}
+    className="harfsaz-chrome absolute -right-3 -top-3 z-20 flex h-6 w-6 items-center justify-center rounded-full border border-line bg-surface text-danger shadow-sm hover:bg-danger hover:text-white"
     >
-      ✕
+    ✕
     </button>
   );
 }

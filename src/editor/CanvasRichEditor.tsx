@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { transliterate } from "./phonetic";
 import { clipboardToLines, escapeHtml, sanitizeStoredHtml } from "./sanitize";
+import { applyFormat } from "./format";
 import { Dir, LangCode } from "../lib/languages";
+import { useDoc } from "../lib/store";
 
 interface GlyphPath {
     path_d: string;
@@ -12,6 +14,14 @@ interface GlyphPath {
     y_advance: number;
     cluster: number;
     units_per_em: number;
+    ascender: number;
+    descender: number;
+}
+
+interface JustifiedLineResult {
+    strategy: "kashida" | "word_spacing" | "none";
+    glyphs: GlyphPath[];
+    extra_word_spacing_px: number;
 }
 
 type AlignType = "right" | "center" | "left" | "justify";
@@ -33,6 +43,13 @@ interface DomTextSegment {
     style: CharStyle;
 }
 
+interface BidiRun {
+    text: string;
+    dir: Dir;
+    paraOffset: number;
+    globalStart: number;
+}
+
 interface DomParagraph {
     index: number;
     text: string;
@@ -41,6 +58,10 @@ interface DomParagraph {
     globalStart: number;
     globalEnd: number;
     charStyles: CharStyle[];
+    runs: BidiRun[];
+    listDepth: number;
+    listType: "none" | "ordered" | "unordered";
+    listMarker: string;
 }
 
 interface PositionedGlyph extends GlyphPath {
@@ -48,17 +69,26 @@ interface PositionedGlyph extends GlyphPath {
     advancePx: number;
     scale: number;
     isSpace: boolean;
+    runDir: Dir;
     style: CharStyle;
 }
 
 interface VisualLine {
+    paraIndex: number;
+    lineIndexInPara: number;
+    isLastLineOfPara: boolean;
+    linePlainText: string;
     glyphs: PositionedGlyph[];
     totalWidthPx: number;
+    maxLineWidth: number;
     startX: number;
     baselineY: number;
     startGlobal: number;
     endGlobal: number;
     dir: Dir;
+    align: AlignType;
+    listDepth: number;
+    listMarker: string;
 }
 
 const encoder = new TextEncoder();
@@ -92,6 +122,119 @@ function utf8ByteToUtf16(paraText: string, targetByte: number): number {
     return utf16;
 }
 
+function formatListNumber(n: number, lang: LangCode): string {
+    const s = String(n);
+    if (lang.startsWith("ar")) {
+        return s.replace(/\d/g, (d) => "٠١٢٣٤٥٦٧٨٩"[Number(d)]);
+    }
+    if (/^(ur|fa)/.test(lang)) {
+        return s.replace(/\d/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[Number(d)]);
+    }
+    return s;
+}
+
+function isStrongRtlChar(ch: string): boolean {
+    const code = ch.codePointAt(0) ?? 0;
+    return (
+        (code >= 0x0590 && code <= 0x08ff) ||
+        (code >= 0xfb1d && code <= 0xfdff) ||
+        (code >= 0xfe70 && code <= 0xfeff)
+    );
+}
+
+function isStrongLtrChar(ch: string): boolean {
+    const code = ch.codePointAt(0) ?? 0;
+    return (
+        (code >= 0x0041 && code <= 0x005a) ||
+        (code >= 0x0061 && code <= 0x007a) ||
+        (code >= 0x0030 && code <= 0x0039) ||
+        (code >= 0x00c0 && code <= 0x024f)
+    );
+}
+
+/**
+ * Splits a paragraph into directional runs (`rtl` for Arabic/Urdu, `ltr` for English/digits)
+ * so embedded English phrases like "God is Love" shape left-to-right instead of mirroring.
+ */
+function splitBidiRuns(
+    text: string,
+    baseDir: Dir,
+    paraGlobalStart: number
+): BidiRun[] {
+    if (!text) return [];
+
+    const chars = Array.from(text);
+    const dirs: Dir[] = new Array(chars.length).fill(baseDir);
+
+    for (let i = 0; i < chars.length; i++) {
+        if (isStrongRtlChar(chars[i])) dirs[i] = "rtl";
+        else if (isStrongLtrChar(chars[i])) dirs[i] = "ltr";
+        else {
+            // Neutral (space/punctuation): inherit previous strong run, else look ahead, else baseDir
+            let resolved: Dir | null = i > 0 ? dirs[i - 1] : null;
+            if (!resolved) {
+                for (let j = i + 1; j < chars.length; j++) {
+                    if (isStrongRtlChar(chars[j])) {
+                        resolved = "rtl";
+                        break;
+                    }
+                    if (isStrongLtrChar(chars[j])) {
+                        resolved = "ltr";
+                        break;
+                    }
+                }
+            }
+            dirs[i] = resolved ?? baseDir;
+        }
+    }
+
+    // Keep spaces/punctuation between two strong LTR chars as LTR (e.g. "God is Love.")
+    for (let i = 1; i < chars.length - 1; i++) {
+        if (!isStrongRtlChar(chars[i]) && !isStrongLtrChar(chars[i])) {
+            if (dirs[i - 1] === "ltr" && dirs[i + 1] === "ltr") {
+                dirs[i] = "ltr";
+            } else if (dirs[i - 1] === "rtl" && dirs[i + 1] === "rtl") {
+                dirs[i] = "rtl";
+            }
+        }
+    }
+
+    const runs: BidiRun[] = [];
+    let runStartUtf16 = 0;
+    let currentText = "";
+    let currentDir = dirs[0];
+    let utf16Cursor = 0;
+
+    for (let i = 0; i < chars.length; i++) {
+        const ch = chars[i];
+        if (dirs[i] !== currentDir && currentText.length > 0) {
+            runs.push({
+                text: currentText,
+                dir: currentDir,
+                paraOffset: runStartUtf16,
+                globalStart: paraGlobalStart + runStartUtf16,
+            });
+            runStartUtf16 = utf16Cursor;
+            currentText = ch;
+            currentDir = dirs[i];
+        } else {
+            currentText += ch;
+        }
+        utf16Cursor += ch.length;
+    }
+
+    if (currentText.length > 0) {
+        runs.push({
+            text: currentText,
+            dir: currentDir,
+            paraOffset: runStartUtf16,
+            globalStart: paraGlobalStart + runStartUtf16,
+        });
+    }
+
+    return runs;
+}
+
 function resolveElementStyle(el: Element | null, base: CharStyle): CharStyle {
     if (!el) return base;
     let bold = base.bold;
@@ -112,7 +255,7 @@ function resolveElementStyle(el: Element | null, base: CharStyle): CharStyle {
         const tag = node.tagName;
         if (tag === "B" || tag === "STRONG") bold = true;
         if (tag === "I" || tag === "EM") italic = true;
-        if (tag === "U") underline = true;
+        if (tag === "U" || tag === "INS") underline = true;
 
         const htmlEl = node as HTMLElement;
         const s = htmlEl.style;
@@ -123,7 +266,10 @@ function resolveElementStyle(el: Element | null, base: CharStyle): CharStyle {
             if (s.fontStyle === "italic") italic = true;
             else if (s.fontStyle === "normal") italic = false;
 
-            if (s.textDecoration?.includes("underline") || s.textDecorationLine?.includes("underline")) {
+            if (
+                s.textDecoration?.includes("underline") ||
+                s.textDecorationLine?.includes("underline")
+            ) {
                 underline = true;
             }
             if (s.color) color = s.color;
@@ -140,23 +286,19 @@ function resolveElementStyle(el: Element | null, base: CharStyle): CharStyle {
     return { bold, italic, underline, color, fontSize };
 }
 
-/**
- * Parses the invisible `.text-frame-edit` DOM into paragraphs, per-character styles,
- * and a flat list of `DomTextSegment`s for bidirectional DOM <-> Canvas selection mapping.
- */
 function parseEditorDom(
     host: HTMLElement,
     defaultDir: Dir,
+        lang: LangCode,
         baseStyle: CharStyle,
-        defaultAlign: AlignType
+        overrideAlign?: AlignType
 ): { paragraphs: DomParagraph[]; segments: DomTextSegment[] } {
     const blockSelector = "div,p,li,h1,h2,h3,h4,h5,h6,blockquote";
-    const childElements = Array.from(host.children);
-    const blocks: HTMLElement[] =
-    childElements.length > 0 &&
-    childElements.every((c) => c.matches(blockSelector))
-    ? (childElements as HTMLElement[])
-    : [host];
+    const allBlocks = Array.from(host.querySelectorAll<HTMLElement>(blockSelector));
+    const leafBlocks = allBlocks.filter(
+        (el) => !Array.from(el.children).some((c) => c.matches(blockSelector))
+    );
+    const blocks = leafBlocks.length > 0 ? leafBlocks : [host];
 
     const paragraphs: DomParagraph[] = [];
     const segments: DomTextSegment[] = [];
@@ -164,9 +306,43 @@ function parseEditorDom(
 
     blocks.forEach((block, paraIndex) => {
         const paraStart = globalCursor;
-        const paraDir =
-        ((block.getAttribute("dir") as Dir) || defaultDir) === "ltr" ? "ltr" : "rtl";
-        const blockAlign = (block.style?.textAlign as AlignType) || defaultAlign;
+        const attrDir = block.getAttribute("dir") as Dir | null;
+        const paraDir: Dir = attrDir === "ltr" || attrDir === "rtl" ? attrDir : defaultDir;
+        const defaultAlignForDir: AlignType = paraDir === "ltr" ? "left" : "right";
+        const blockAlign =
+        (block.style?.textAlign as AlignType) || overrideAlign || defaultAlignForDir;
+
+        let listDepth = 0;
+        let listType: "none" | "ordered" | "unordered" = "none";
+        let listMarker = "";
+
+        if (block.tagName === "LI") {
+            let cur: HTMLElement | null = block.parentElement;
+            while (cur && cur !== host) {
+                if (cur.tagName === "UL" || cur.tagName === "OL") {
+                    if (listDepth === 0) {
+                        listType = cur.tagName === "OL" ? "ordered" : "unordered";
+                        if (listType === "ordered") {
+                            const startAttr = parseInt(cur.getAttribute("start") || "1", 10) || 1;
+                            const siblings = Array.from(cur.children).filter(
+                                (c) => c.tagName === "LI"
+                            );
+                            const itemIdx = siblings.indexOf(block);
+                            listMarker = `${formatListNumber(
+                                startAttr + Math.max(0, itemIdx),
+                                                             lang
+                            )}.`;
+                        }
+                    }
+                    listDepth++;
+                }
+                cur = cur.parentElement;
+            }
+            if (listType === "unordered") {
+                listMarker = listDepth > 1 ? "◦" : "•";
+            }
+        }
+
         const charStyles: CharStyle[] = [];
         let paraText = "";
 
@@ -176,6 +352,9 @@ function parseEditorDom(
         node;
         node = walker.nextNode() as Text | null
         ) {
+            if (node.parentElement?.closest("ul,ol") !== block.closest("ul,ol")) {
+                continue;
+            }
             const value = node.nodeValue ?? "";
             if (!value.length) continue;
 
@@ -192,9 +371,7 @@ function parseEditorDom(
                 style,
             });
 
-            for (let i = 0; i < value.length; i++) {
-                charStyles.push(style);
-            }
+            for (let i = 0; i < value.length; i++) charStyles.push(style);
             paraText += value;
             globalCursor = segEnd;
         }
@@ -207,15 +384,16 @@ function parseEditorDom(
             globalStart: paraStart,
             globalEnd: globalCursor,
             charStyles,
+            runs: splitBidiRuns(paraText, paraDir, paraStart),
+                        listDepth,
+                        listType,
+                        listMarker,
         });
 
-        // Account for newline separator between blocks
-        if (paraIndex < blocks.length - 1) {
-            globalCursor += 1;
-        }
+        if (paraIndex < blocks.length - 1) globalCursor += 1;
     });
 
-    return { paragraphs, segments };
+        return { paragraphs, segments };
 }
 
 function domPointToGlobalOffset(
@@ -227,12 +405,9 @@ function domPointToGlobalOffset(
 ): number {
     if (container.nodeType === Node.TEXT_NODE) {
         const seg = segments.find((s) => s.node === container);
-        if (seg) {
-            return Math.min(seg.globalEnd, seg.globalStart + offset);
-        }
+        if (seg) return Math.min(seg.globalEnd, seg.globalStart + offset);
     }
 
-    // Element boundary fallback (e.g., empty line or end of block)
     const block =
     container === host
     ? host.children[Math.min(offset, Math.max(0, host.children.length - 1))]
@@ -260,7 +435,6 @@ function globalOffsetToDomPoint(
         }
     }
 
-    // Empty paragraph or empty editor fallback
     for (let i = 0; i < paragraphs.length; i++) {
         const p = paragraphs[i];
         if (globalOffset >= p.globalStart && globalOffset <= p.globalEnd) {
@@ -293,98 +467,144 @@ function computeAlignedStartX(
     }
 }
 
-function wrapParagraphGlyphs(
+function wrapParagraphRuns(
     para: DomParagraph,
-    rawGlyphs: GlyphPath[],
+    runGlyphs: GlyphPath[][],
     baseStyle: CharStyle,
     paddingX: number,
     maxLineWidth: number,
     rightEdgeX: number,
     startingBaselineY: number,
     lineHeightPx: number
-): VisualLine[] {
-    if (!rawGlyphs || rawGlyphs.length === 0) {
+):  [] {
+    const indentPx = para.listDepth * (baseStyle.fontSize * 1.1);
+    const effMaxWidth = Math.max(20, maxLineWidth - indentPx);
+    const effPaddingX = para.dir === "ltr" ? paddingX + indentPx : paddingX;
+    const effRightEdgeX = para.dir === "rtl" ? rightEdgeX - indentPx : rightEdgeX;
+
+    if (para.runs.length === 0) {
         return [
             {
+                paraIndex: para.index,
+                lineIndexInPara: 0,
+                isLastLineOfPara: true,
+                linePlainText: "",
                 glyphs: [],
                 totalWidthPx: 0,
+                maxLineWidth: effMaxWidth,
                 startX: computeAlignedStartX(
                     para.align,
                     para.dir,
-                    paddingX,
-                    maxLineWidth,
-                    rightEdgeX,
+                    effPaddingX,
+                    effMaxWidth,
+                    effRightEdgeX,
                     0
                 ),
                 baselineY: startingBaselineY,
                 startGlobal: para.globalStart,
                 endGlobal: para.globalEnd,
                 dir: para.dir,
+                align: para.align,
+                listDepth: para.listDepth,
+                listMarker: para.listMarker,
             },
         ];
     }
 
     type Chunk = {
         glyphs: PositionedGlyph[];
+        text: string;
         widthPx: number;
         isSpace: boolean;
         minPos: number;
         maxPos: number;
+        runIdx: number;
     };
 
-    const paraBytes = encoder.encode(para.text);
-    const visualChunks: Chunk[] = [];
-    let currentChunk: PositionedGlyph[] = [];
+    // Build logical-order chunks across all Bidi runs while keeping each chunk's internal glyphs visual L-to-R
+    const logicalChunks: Chunk[] = [];
 
-    const flushChunk = (isSpace: boolean) => {
-        if (currentChunk.length === 0) return;
-        let widthPx = 0;
-        let minPos = Infinity;
-        let maxPos = 0;
-        for (const g of currentChunk) {
-            widthPx += g.advancePx;
-            if (g.globalPos < minPos) minPos = g.globalPos;
-            if (g.globalPos > maxPos) maxPos = g.globalPos;
-        }
-        visualChunks.push({ glyphs: currentChunk, widthPx, isSpace, minPos, maxPos });
-        currentChunk = [];
-    };
+    para.runs.forEach((run, runIdx) => {
+        const rawGlyphs = runGlyphs[runIdx] ?? [];
+        const runBytes = encoder.encode(run.text);
+        const runVisualChunks: Chunk[] = [];
+        let currentChunk: PositionedGlyph[] = [];
+        let currentChunkText = "";
 
-    for (const g of rawGlyphs) {
-        const isSpaceGlyph = g.path_d.length === 0 && paraBytes[g.cluster] === 0x20;
-        const utf16Idx = utf8ByteToUtf16(para.text, g.cluster);
-        const globalPos = para.globalStart + utf16Idx;
-        const style = para.charStyles[utf16Idx] ?? baseStyle;
-        const unitsPerEm = g.units_per_em > 0 ? g.units_per_em : 2048;
-        const glyphScale = style.fontSize / unitsPerEm;
-
-        const positioned: PositionedGlyph = {
-            ...g,
-            globalPos,
-            scale: glyphScale,
-            advancePx: g.x_advance * glyphScale,
-            isSpace: isSpaceGlyph,
-            style,
+        const flush = (isSpace: boolean) => {
+            if (currentChunk.length === 0) return;
+            let widthPx = 0;
+            let minPos = Infinity;
+            let maxPos = 0;
+            for (const g of currentChunk) {
+                widthPx += g.advancePx;
+                if (g.globalPos < minPos) minPos = g.globalPos;
+                if (g.globalPos > maxPos) maxPos = g.globalPos;
+            }
+            runVisualChunks.push({
+                glyphs: currentChunk,
+                text: currentChunkText,
+                widthPx,
+                isSpace,
+                minPos,
+                maxPos,
+            });
+            currentChunk = [];
+            currentChunkText = "";
         };
 
-        if (isSpaceGlyph) {
-            flushChunk(false);
-            visualChunks.push({
-                glyphs: [positioned],
-                widthPx: positioned.advancePx,
-                isSpace: true,
-                minPos: positioned.globalPos,
-                maxPos: positioned.globalPos,
-            });
-        } else {
-            currentChunk.push(positioned);
+        for (const g of rawGlyphs) {
+            const isSpaceGlyph = g.path_d.length === 0 && runBytes[g.cluster] === 0x20;
+            const utf16InRun = utf8ByteToUtf16(run.text, g.cluster);
+            const utf16InPara = run.paraOffset + utf16InRun;
+            const globalPos = run.globalStart + utf16InRun;
+            const style = para.charStyles[utf16InPara] ?? baseStyle;
+            const upm = g.units_per_em > 0 ? g.units_per_em : 2048;
+            const glyphScale = style.fontSize / upm;
+
+            const positioned: PositionedGlyph = {
+                ...g,
+                globalPos,
+                scale: glyphScale,
+                advancePx: g.x_advance * glyphScale,
+                isSpace: isSpaceGlyph,
+                runDir: run.dir,
+                style,
+            };
+
+            if (isSpaceGlyph) {
+                flush(false);
+                runVisualChunks.push({
+                    glyphs: [positioned],
+                    text: " ",
+                    widthPx: positioned.advancePx,
+                    isSpace: true,
+                    minPos: positioned.globalPos,
+                    maxPos: positioned.globalPos,
+                });
+            } else {
+                currentChunk.push(positioned);
+            }
         }
-    }
-    flushChunk(false);
+        flush(false);
 
-    const logicalChunks =
-    para.dir === "rtl" ? [...visualChunks].reverse() : visualChunks;
+        // Attach logical text to non-space chunks in this run
+        const runLogical =
+        run.dir === "rtl" ? [...runVisualChunks].reverse() : runVisualChunks;
+        const wordsInRun = run.text.split(" ");
+        let wordCursor = 0;
+        for (const chunk of runLogical) {
+            if (!chunk.isSpace) {
+                chunk.text = wordsInRun[wordCursor] ?? "";
+                wordCursor++;
+            } else {
+                wordCursor++;
+            }
+            logicalChunks.push(chunk);
+        }
+    });
 
+    // Pack logical chunks into wrapped lines
     const wrappedLogicalLines: Chunk[][] = [[]];
     let currentLineWidth = 0;
 
@@ -393,7 +613,7 @@ function wrapParagraphGlyphs(
         if (
             line.length > 0 &&
             !chunk.isSpace &&
-            currentLineWidth + chunk.widthPx > maxLineWidth
+            currentLineWidth + chunk.widthPx > effMaxWidth
         ) {
             wrappedLogicalLines.push([chunk]);
             currentLineWidth = chunk.widthPx;
@@ -405,20 +625,35 @@ function wrapParagraphGlyphs(
 
     return wrappedLogicalLines.map((logicalLine, idx) => {
         const isLastLine = idx === wrappedLogicalLines.length - 1;
-        const visualLineChunks =
-        para.dir === "rtl" ? [...logicalLine].reverse() : logicalLine;
+        // const visualLineChunks = para.dir === "rtl" ? [...logicalLine].reverse() : logicalLine;
+
+        // New: reverse groups (by run) for RTL para; within each group reverse chunks only for RTL runs
+        const visualLineChunks = (() => {
+            const groups: { runIdx: number; chunks: Chunk[] }[] = [];
+            for (const c of logicalLine) {
+                const last = groups[groups.length - 1];
+                if (!last || last.runIdx !== c.runIdx) groups.push({ runIdx: c.runIdx, chunks: [c] });
+                else last.chunks.push(c);
+            }
+            const ordered = para.dir === "rtl" ? [...groups].reverse() : groups;
+            return ordered.flatMap((g) => {
+                const runDir = para.runs[g.runIdx]?.dir ?? para.dir;
+                return runDir === "rtl" ? [...g.chunks].reverse() : g.chunks;
+            });
+        })();
 
         const glyphs: PositionedGlyph[] = visualLineChunks.flatMap((c) =>
         c.glyphs.map((g) => ({ ...g }))
         );
         let totalWidthPx = visualLineChunks.reduce((sum, c) => sum + c.widthPx, 0);
 
-        if (para.align === "justify" && !isLastLine && totalWidthPx < maxLineWidth) {
+        // Word-spacing justify fallback when Kashida isn't applied
+        if (para.align === "justify" && !isLastLine && totalWidthPx < effMaxWidth) {
             const spaceGlyphs = glyphs.filter((g) => g.isSpace);
             if (spaceGlyphs.length > 0) {
-                const extraPerSpace = (maxLineWidth - totalWidthPx) / spaceGlyphs.length;
+                const extraPerSpace = (effMaxWidth - totalWidthPx) / spaceGlyphs.length;
                 for (const sg of spaceGlyphs) sg.advancePx += extraPerSpace;
-                totalWidthPx = maxLineWidth;
+                totalWidthPx = effMaxWidth;
             }
         }
 
@@ -431,26 +666,34 @@ function wrapParagraphGlyphs(
         : Math.max(...logicalLine.map((c) => c.maxPos)) + 1;
 
         return {
-            glyphs,
-            totalWidthPx,
-            startX: computeAlignedStartX(
-                para.align,
-                para.dir,
-                paddingX,
-                maxLineWidth,
-                rightEdgeX,
-                totalWidthPx
-            ),
-            baselineY: startingBaselineY + idx * lineHeightPx,
-            startGlobal,
-            endGlobal,
-            dir: para.dir,
+            paraIndex: para.index,
+            lineIndexInPara: idx,
+            isLastLineOfPara: isLastLine,
+            linePlainText: logicalLine.map((c) => c.text).join(""),
+                                   glyphs,
+                                   totalWidthPx,
+                                   maxLineWidth: effMaxWidth,
+                                   startX: computeAlignedStartX(
+                                       para.align,
+                                       para.dir,
+                                       effPaddingX,
+                                       effMaxWidth,
+                                       effRightEdgeX,
+                                       totalWidthPx
+                                   ),
+                                   baselineY: startingBaselineY + idx * lineHeightPx,
+                                   startGlobal,
+                                   endGlobal,
+                                   dir: para.dir,
+                                   align: para.align,
+                                   listDepth: para.listDepth,
+                                   listMarker: para.listMarker,
         };
     });
 }
 
 // ============================================================================
-// CanvasRichEditor: Drop-in replacement for RichEditor
+// CanvasRichEditor
 // ============================================================================
 
 export function CanvasRichEditor({
@@ -461,6 +704,8 @@ export function CanvasRichEditor({
     phonetic,
     lang,
     dir,
+    fontKey,
+    kashida = false,
     phoneticMap,
     style,
     onChange,
@@ -473,6 +718,8 @@ export function CanvasRichEditor({
     phonetic: boolean;
     lang: LangCode;
     dir: Dir;
+    fontKey?: string;
+    kashida?: boolean;
     phoneticMap: Record<string, string> | undefined;
     style: React.CSSProperties;
     onChange: (html: string, text: string, checkpoint?: boolean) => void;
@@ -488,20 +735,24 @@ export function CanvasRichEditor({
 
     const [size, setSize] = useState({ width: 500, height: 240 });
     const [domVersion, setDomVersion] = useState(0);
-    const [selectionRange, setSelectionRange] = useState<{
-        from: number;
-        to: number;
-        head: number;
-        empty: boolean;
-    }>({ from: 0, to: 0, head: 0, empty: true });
+    const [selectionRange, setSelectionRange] = useState({
+        from: 0,
+        to: 0,
+        head: 0,
+        empty: true,
+    });
     const [isFocused, setIsFocused] = useState(false);
     const [caretVisible, setCaretVisible] = useState(true);
 
     const [shapedState, setShapedState] = useState<{
         paragraphs: DomParagraph[];
         segments: DomTextSegment[];
-        glyphsPerPara: GlyphPath[][];
-    }>({ paragraphs: [], segments: [], glyphsPerPara: [] });
+        runGlyphsPerPara: GlyphPath[][][];
+    }>({ paragraphs: [], segments: [], runGlyphsPerPara: [] });
+
+    const [justifiedLinesMap, setJustifiedLinesMap] = useState<
+    Record<string, JustifiedLineResult>
+    >({});
 
     const visualLinesRef = useRef<VisualLine[]>([]);
     const canvasSelectionRectRef = useRef<DOMRect | null>(null);
@@ -516,8 +767,7 @@ export function CanvasRichEditor({
     typeof style.lineHeight === "number"
     ? style.lineHeight
     : parseFloat(String(style.lineHeight || 1.7)) || 1.7;
-    const defaultAlign: AlignType =
-    (style.textAlign as AlignType) || (dir === "ltr" ? "left" : "right");
+    const overrideAlign = style.textAlign as AlignType | undefined;
 
     const baseCharStyle: CharStyle = {
         bold: Number(style.fontWeight) >= 600 || style.fontWeight === "bold",
@@ -527,7 +777,6 @@ export function CanvasRichEditor({
         fontSize: baseFontSize,
     };
 
-    // Track frame container dimensions dynamically
     useEffect(() => {
         const el = wrapperRef.current;
         if (!el) return;
@@ -550,7 +799,6 @@ export function CanvasRichEditor({
         }
     }, []);
 
-    // Expose exact Canvas selection rect to SelectionMenu.tsx
     useEffect(() => {
         const host = hostRef.current as
         | (HTMLDivElement & { __canvasSelectionRect?: () => DOMRect | null })
@@ -562,7 +810,6 @@ export function CanvasRichEditor({
         };
     }, []);
 
-    // Seed invisible DOM from props (mount, external change when unfocused, or revision bump)
     useEffect(() => {
         const el = hostRef.current;
         if (!el) return;
@@ -586,7 +833,6 @@ export function CanvasRichEditor({
         }
     }, [html, fallbackText, revision]);
 
-    // Always emit BOTH html and plain text to handleRichChange(html, text, checkpoint)
     const emit = useCallback(
         (event?: Event | React.FormEvent) => {
             const el = hostRef.current;
@@ -600,7 +846,6 @@ export function CanvasRichEditor({
         [onChange]
     );
 
-    // Native beforeinput (phonetic Urdu), paste, and harfsaz-format listeners
     const phoneticRef = useRef(phonetic);
     const mapRef = useRef(phoneticMap);
     phoneticRef.current = phonetic;
@@ -668,7 +913,7 @@ export function CanvasRichEditor({
         };
     }, [emit]);
 
-    // Shape all paragraphs via Rust whenever DOM content or style changes
+    // Shape each Bidi run independently with its own direction (`rtl` vs `ltr`)
     useEffect(() => {
         const el = hostRef.current;
         if (!el) return;
@@ -677,23 +922,29 @@ export function CanvasRichEditor({
         const { paragraphs, segments } = parseEditorDom(
             el,
             dir,
+            lang,
             baseCharStyle,
-            defaultAlign
+            overrideAlign
         );
 
         Promise.all(
             paragraphs.map((p) =>
-            p.text.length > 0
-            ? invoke<GlyphPath[]>("get_shaped_glyph_paths", {
-                text: p.text,
-                dir: p.dir,
-            })
-            : Promise.resolve([])
+            Promise.all(
+                p.runs.map((run) =>
+                run.text.length > 0
+                ? invoke<GlyphPath[]>("get_shaped_glyph_paths", {
+                    text: run.text,
+                    dir: run.dir,
+                    fontKey,
+                })
+                : Promise.resolve([])
+                )
+            )
             )
         )
-        .then((glyphsPerPara) => {
+        .then((runGlyphsPerPara) => {
             if (!isStale) {
-                setShapedState({ paragraphs, segments, glyphsPerPara });
+                setShapedState({ paragraphs, segments, runGlyphsPerPara });
             }
         })
         .catch((err) => console.error("Rust shaping error:", err));
@@ -704,6 +955,8 @@ export function CanvasRichEditor({
     }, [
         domVersion,
         dir,
+        lang,
+        fontKey,
         style.fontSize,
         style.fontWeight,
         style.fontStyle,
@@ -712,7 +965,6 @@ export function CanvasRichEditor({
         style.textAlign,
     ]);
 
-    // Sync window.getSelection() -> Canvas selection state
     const syncSelectionFromDom = useCallback(() => {
         const el = hostRef.current;
         const sel = window.getSelection();
@@ -725,8 +977,9 @@ export function CanvasRichEditor({
         const { paragraphs, segments } = parseEditorDom(
             el,
             dir,
+            lang,
             baseCharStyle,
-            defaultAlign
+            overrideAlign
         );
         const startOff = domPointToGlobalOffset(
             el,
@@ -758,7 +1011,7 @@ export function CanvasRichEditor({
                           head: headOff,
                           empty: range.collapsed,
         });
-    }, [dir, defaultAlign, baseCharStyle.fontSize]);
+    }, [dir, lang, overrideAlign, baseCharStyle.fontSize]);
 
     useEffect(() => {
         document.addEventListener("selectionchange", syncSelectionFromDom);
@@ -766,28 +1019,104 @@ export function CanvasRichEditor({
         document.removeEventListener("selectionchange", syncSelectionFromDom);
     }, [syncSelectionFromDom]);
 
-    // Intercept Ctrl+A / Meta+A when this frame's invisible editor is focused
+    // Capture-phase keyboard handler: Ctrl+A, Tab/Shift+Tab, Ctrl+B/I/U/Z/Y
     useEffect(() => {
         if (readOnly) return;
+
         const onGlobalKeyDown = (e: KeyboardEvent) => {
-            if (document.activeElement !== hostRef.current) return;
-            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+            const host = hostRef.current;
+            if (!host || document.activeElement !== host) return;
+
+            const isMod = e.ctrlKey || e.metaKey;
+            const keyLower = e.key.toLowerCase();
+
+            // Tab / Shift+Tab: indent/outdent inside editor instead of moving DOM focus
+            if (e.key === "Tab") {
                 e.preventDefault();
                 e.stopPropagation();
-                const el = hostRef.current;
-                if (!el) return;
+
+                if (e.shiftKey) {
+                    const sel = window.getSelection();
+                    if (sel && sel.rangeCount > 0 && sel.isCollapsed) {
+                        const r = sel.getRangeAt(0);
+                        if (r.startContainer.nodeType === Node.TEXT_NODE) {
+                            const txt = r.startContainer as Text;
+                            const before = txt.data.slice(0, r.startOffset);
+                            const match = before.match(/[\u00A0 ]{1,4}$/);
+                            if (match) {
+                                txt.deleteData(r.startOffset - match[0].length, match[0].length);
+                                const newPos = r.startOffset - match[0].length;
+                                r.setStart(txt, newPos);
+                                r.setEnd(txt, newPos);
+                                sel.removeAllRanges();
+                                sel.addRange(r);
+                            }
+                        }
+                    }
+                } else {
+                    document.execCommand("insertText", false, "\u00A0\u00A0\u00A0\u00A0");
+                }
+                emit();
+                syncSelectionFromDom();
+                return;
+            }
+
+            if (isMod && keyLower === "a") {
+                e.preventDefault();
+                e.stopPropagation();
                 const range = document.createRange();
-                range.selectNodeContents(el);
+                range.selectNodeContents(host);
                 const sel = window.getSelection();
                 sel?.removeAllRanges();
                 sel?.addRange(range);
                 syncSelectionFromDom();
+                return;
+            }
+
+            if (isMod && (keyLower === "b" || keyLower === "i" || keyLower === "u")) {
+                e.preventDefault();
+                e.stopPropagation();
+                const cmd =
+                keyLower === "b" ? "bold" : keyLower === "i" ? "italic" : "underline";
+                const sel = window.getSelection();
+                if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
+                    applyFormat(cmd);
+                    host.dispatchEvent(new Event("harfsaz-format", { bubbles: true }));
+                    syncSelectionFromDom();
+                } else {
+                    const docStore = useDoc.getState();
+                    const activePageId = docStore.activePageId;
+                    const frame = docStore.pages
+                    .find((p) => p.id === activePageId)
+                    ?.frames.find((f) => f.id === frameId);
+                    if (frame) {
+                        docStore.updateFrame(activePageId, frameId, {
+                            [cmd]: !frame[cmd],
+                        });
+                    }
+                }
+                return;
+            }
+
+            if (isMod && keyLower === "z") {
+                e.preventDefault();
+                e.stopPropagation();
+                if (e.shiftKey) useDoc.getState().redo();
+                else useDoc.getState().undo();
+                return;
+            }
+
+            if (isMod && keyLower === "y") {
+                e.preventDefault();
+                e.stopPropagation();
+                useDoc.getState().redo();
             }
         };
+
         window.addEventListener("keydown", onGlobalKeyDown, { capture: true });
         return () =>
         window.removeEventListener("keydown", onGlobalKeyDown, { capture: true });
-    }, [readOnly, syncSelectionFromDom]);
+    }, [readOnly, frameId, emit, syncSelectionFromDom]);
 
     useEffect(() => {
         if (!isFocused || readOnly) {
@@ -798,6 +1127,49 @@ export function CanvasRichEditor({
         const timer = setInterval(() => setCaretVisible((v) => !v), 530);
         return () => clearInterval(timer);
     }, [isFocused, readOnly, selectionRange]);
+
+    // Optional Kashida justification per non-last justified line
+    useEffect(() => {
+        if (!kashida) {
+            setJustifiedLinesMap({});
+            return;
+        }
+        let isStale = false;
+        const targets = visualLinesRef.current.filter(
+            (l) =>
+            l.align === "justify" &&
+            !l.isLastLineOfPara &&
+            l.dir === "rtl" &&
+            l.linePlainText.trim().length > 0
+        );
+
+        Promise.all(
+            targets.map((l) =>
+            invoke<JustifiedLineResult>("justify_line_with_kashida", {
+                text: l.linePlainText,
+                dir: l.dir,
+                fontSize: baseFontSize,
+                targetWidthPx: l.maxLineWidth,
+                fontKey,
+                maxTatweelsPerWord: 4,
+            }).then((res) => ({
+                key: `${l.paraIndex}:${l.lineIndexInPara}:${l.linePlainText}`,
+                res,
+            }))
+            )
+        )
+        .then((entries) => {
+            if (isStale) return;
+            const map: Record<string, JustifiedLineResult> = {};
+            for (const e of entries) map[e.key] = e.res;
+            setJustifiedLinesMap(map);
+        })
+        .catch(() => {});
+
+        return () => {
+            isStale = true;
+        };
+    }, [shapedState, kashida, baseFontSize, fontKey, size.width]);
 
     // Main Canvas Draw Loop
     useEffect(() => {
@@ -813,20 +1185,39 @@ export function CanvasRichEditor({
         ctx.clearRect(0, 0, size.width, size.height);
 
         const paddingX = 8;
-        const paddingTop = 8;
+        const stylePaddingTop =
+        typeof style.paddingTop === "number"
+        ? style.paddingTop
+        : parseFloat(String(style.paddingTop || 6)) || 6;
+        const styleMarginTop =
+        typeof style.marginTop === "number"
+        ? style.marginTop
+        : parseFloat(String(style.marginTop || 0)) || 0;
+
+        // Derive ascender offset from font metrics when available so Write & Preview align identically
+        const sampleGlyph = shapedState.runGlyphsPerPara
+        .flat()
+        .flat()
+        .find((g) => g.units_per_em > 0);
+        const ascenderPx = sampleGlyph
+        ? (sampleGlyph.ascender / sampleGlyph.units_per_em) * baseFontSize
+        : baseFontSize * 0.9;
+
         const maxLineWidth = Math.max(20, size.width - paddingX * 2);
         const rightEdgeX = size.width - paddingX;
-        // Ensure Nastaliq lines have enough vertical clearance even if frame.lineHeight is tight
         const effectiveLineHeight = Math.max(lineHeightMult, 1.7) * baseFontSize;
 
         const allLines: VisualLine[] = [];
-        let currentBaselineY = paddingTop + baseFontSize * 1.1;
+        let currentBaselineY = Math.max(
+            baseFontSize * 0.85,
+            stylePaddingTop + styleMarginTop + ascenderPx
+        );
 
         shapedState.paragraphs.forEach((para, idx) => {
-            const rawGlyphs = shapedState.glyphsPerPara[idx] ?? [];
-            const wrapped = wrapParagraphGlyphs(
+            const runGlyphs = shapedState.runGlyphsPerPara[idx] ?? [];
+            const wrapped = wrapParagraphRuns(
                 para,
-                rawGlyphs,
+                runGlyphs,
                 baseCharStyle,
                 paddingX,
                 maxLineWidth,
@@ -841,7 +1232,7 @@ export function CanvasRichEditor({
         visualLinesRef.current = allLines;
         const { from, to, head, empty } = selectionRange;
 
-        // Pass A: Selection highlight + compute Canvas DOMRect for SelectionMenu
+        // Pass A: Selection highlight + Canvas DOMRect for SelectionMenu
         let nextDomRect: DOMRect | null = null;
         if (!empty) {
             let minX = Infinity;
@@ -882,8 +1273,49 @@ export function CanvasRichEditor({
         }
         canvasSelectionRectRef.current = nextDomRect;
 
-        // Pass B: Draw Rust-shaped glyphs with inline Bold, Italic, Underline, Color
+        // Pass B: Draw list markers + shaped glyphs (including Kashida display override if active)
         for (const line of allLines) {
+            if (line.lineIndexInPara === 0 && line.listDepth > 0 && line.listMarker) {
+                const indentPx = line.listDepth * (baseFontSize * 1.1);
+                ctx.save();
+                ctx.fillStyle = baseCharStyle.color;
+                ctx.font = `${Math.round(baseFontSize * 0.72)}px sans-serif`;
+                ctx.textAlign = line.dir === "rtl" ? "left" : "right";
+                const markerX =
+                line.dir === "rtl"
+                ? rightEdgeX - indentPx + baseFontSize * 0.35
+                : paddingX + indentPx - baseFontSize * 0.35;
+                ctx.fillText(line.listMarker, markerX, line.baselineY);
+                ctx.restore();
+            }
+
+            const kKey = `${line.paraIndex}:${line.lineIndexInPara}:${line.linePlainText}`;
+            const kashidaOverride = kashida ? justifiedLinesMap[kKey] : undefined;
+
+            if (kashidaOverride && kashidaOverride.strategy === "kashida") {
+                let penX =
+                line.dir === "rtl" ? rightEdgeX - line.maxLineWidth : line.startX;
+                const upm = kashidaOverride.glyphs[0]?.units_per_em || 2048;
+                const kScale = baseFontSize / upm;
+                ctx.fillStyle = baseCharStyle.color;
+
+                for (const kg of kashidaOverride.glyphs) {
+                    const isSp = kg.path_d.length === 0;
+                    const adv =
+                    kg.x_advance * kScale +
+                    (isSp ? kashidaOverride.extra_word_spacing_px : 0);
+                    if (kg.path_d) {
+                        ctx.save();
+                        ctx.translate(penX + kg.x_offset * kScale, line.baselineY - kg.y_offset * kScale);
+                        ctx.scale(kScale, -kScale);
+                        ctx.fill(new Path2D(kg.path_d));
+                        ctx.restore();
+                    }
+                    penX += adv;
+                }
+                continue;
+            }
+
             let penX = line.startX;
             for (const g of line.glyphs) {
                 ctx.fillStyle = g.style.color;
@@ -915,7 +1347,10 @@ export function CanvasRichEditor({
                     ctx.lineWidth = Math.max(1, g.style.fontSize * 0.05);
                     ctx.beginPath();
                     ctx.moveTo(penX, line.baselineY + g.style.fontSize * 0.25);
-                    ctx.lineTo(penX + g.advancePx, line.baselineY + g.style.fontSize * 0.25);
+                    ctx.lineTo(
+                        penX + g.advancePx,
+                        line.baselineY + g.style.fontSize * 0.25
+                    );
                     ctx.stroke();
                 }
 
@@ -936,20 +1371,32 @@ export function CanvasRichEditor({
             let caretX = targetLine.startX;
             for (const g of targetLine.glyphs) {
                 const shouldAdvance =
-                targetLine.dir === "rtl" ? g.globalPos >= head : g.globalPos < head;
+                g.runDir === "rtl" ? g.globalPos >= head : g.globalPos < head;
                 if (shouldAdvance) caretX += g.advancePx;
             }
 
             ctx.strokeStyle = "#2563eb";
             ctx.lineWidth = 2;
             ctx.beginPath();
-            ctx.moveTo(caretX, targetLine.baselineY - baseFontSize * 0.9);
+            ctx.moveTo(caretX, targetLine.baselineY - baseFontSize * 0.85);
             ctx.lineTo(caretX, targetLine.baselineY + baseFontSize * 0.45);
             ctx.stroke();
         }
-    }, [shapedState, selectionRange, isFocused, caretVisible, readOnly, size, baseFontSize, lineHeightMult]);
+    }, [
+        shapedState,
+        justifiedLinesMap,
+        kashida,
+        selectionRange,
+        isFocused,
+        caretVisible,
+        readOnly,
+        size,
+        baseFontSize,
+        lineHeightMult,
+        style.paddingTop,
+        style.marginTop,
+    ]);
 
-    // Hit-test Canvas (clientX, clientY) -> global UTF-16 offset
     const hitTestCanvas = useCallback(
         (clientX: number, clientY: number): number => {
             const canvas = canvasRef.current;
@@ -984,7 +1431,7 @@ export function CanvasRichEditor({
                 const dist = Math.abs(clickX - edgeX);
                 if (dist < bestDistX) {
                     bestDistX = dist;
-                    targetGlobal = closestLine.dir === "rtl" ? g.globalPos : g.globalPos + 1;
+                    targetGlobal = g.runDir === "rtl" ? g.globalPos : g.globalPos + 1;
                 }
                 penX = edgeX;
             }
@@ -994,37 +1441,40 @@ export function CanvasRichEditor({
         [baseFontSize]
     );
 
-    const setDomSelectionOffsets = useCallback((anchorGlobal: number, focusGlobal: number) => {
-        const el = hostRef.current;
-        if (!el) return;
-        const sel = window.getSelection();
-        if (!sel) return;
+    const setDomSelectionOffsets = useCallback(
+        (anchorGlobal: number, focusGlobal: number) => {
+            const el = hostRef.current;
+            if (!el) return;
+            const sel = window.getSelection();
+            if (!sel) return;
 
-        const a = globalOffsetToDomPoint(
-            el,
-            anchorGlobal,
-            shapedState.segments,
-            shapedState.paragraphs
-        );
-        const f = globalOffsetToDomPoint(
-            el,
-            focusGlobal,
-            shapedState.segments,
-            shapedState.paragraphs
-        );
+            const a = globalOffsetToDomPoint(
+                el,
+                anchorGlobal,
+                shapedState.segments,
+                shapedState.paragraphs
+            );
+            const f = globalOffsetToDomPoint(
+                el,
+                focusGlobal,
+                shapedState.segments,
+                shapedState.paragraphs
+            );
 
-        if (typeof sel.setBaseAndExtent === "function") {
-            sel.setBaseAndExtent(a.node, a.offset, f.node, f.offset);
-        } else {
-            const range = document.createRange();
-            const [start, end] = anchorGlobal <= focusGlobal ? [a, f] : [f, a];
-            range.setStart(start.node, start.offset);
-            range.setEnd(end.node, end.offset);
-            sel.removeAllRanges();
-            sel.addRange(range);
-        }
-        syncSelectionFromDom();
-    }, [shapedState.segments, shapedState.paragraphs, syncSelectionFromDom]);
+            if (typeof sel.setBaseAndExtent === "function") {
+                sel.setBaseAndExtent(a.node, a.offset, f.node, f.offset);
+            } else {
+                const range = document.createRange();
+                const [start, end] = anchorGlobal <= focusGlobal ? [a, f] : [f, a];
+                range.setStart(start.node, start.offset);
+                range.setEnd(end.node, end.offset);
+                sel.removeAllRanges();
+                sel.addRange(range);
+            }
+            syncSelectionFromDom();
+        },
+        [shapedState.segments, shapedState.paragraphs, syncSelectionFromDom]
+    );
 
     useEffect(() => {
         const onMove = (e: MouseEvent) => {
@@ -1056,8 +1506,6 @@ export function CanvasRichEditor({
         setDomSelectionOffsets(anchorGlobal, clickedGlobal);
     };
 
-    // Right-click: ensure a valid DOM selection inside `.text-frame-edit` and
-    // forward the `contextmenu` event to `hostRef` so `SelectionMenu.tsx` opens.
     const handleCanvasContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
         if (readOnly) return;
         e.preventDefault();
@@ -1068,7 +1516,6 @@ export function CanvasRichEditor({
         if (selectionRange.empty) {
             const pos = hitTestCanvas(e.clientX, e.clientY);
             const text = host.innerText;
-            // Select the word around `pos` so `SelectionMenu` (which requires non-collapsed) opens
             let start = pos;
             let end = pos;
             while (start > 0 && !/\s/.test(text[start - 1])) start--;
@@ -1098,7 +1545,6 @@ export function CanvasRichEditor({
             overflow: "hidden",
         }}
         >
-        {/* Invisible DOM model: receives focus, keyboard, IME, execCommand, and SelectionMenu */}
         <div
         ref={hostRef}
         className="text-frame-edit"
@@ -1135,7 +1581,6 @@ export function CanvasRichEditor({
         onBlur={() => setIsFocused(false)}
         />
 
-        {/* Visible Rust-shaped Nastaliq Canvas */}
         <canvas
         ref={canvasRef}
         onMouseDown={handleCanvasMouseDown}
