@@ -146,13 +146,20 @@ import { defaultNumerals, editorForFrame, formatList, NumeralStyle, PARAGRAPH_ST
       <button
       disabled={!!disabled}
       aria-pressed={!!sel?.frame.kashida}
-      title="Kashida justification (Tatweel / word spacing on justified lines)"
+      title="Kashida justification — auto-sets Justify align; needs a Kashida-capable font (Amiri, Noto Naskh)"
       onClick={() => {
         if (!sel) return;
-        updateFrame(sel.page.id, sel.frame.id, { kashida: !sel.frame.kashida });
+        const next = !sel.frame.kashida;
+        updateFrame(
+          sel.page.id,
+          sel.frame.id,
+          next
+          ? { kashida: true, align: "justify" }
+          : { kashida: false }
+        );
       }}
       >
-      ـ Kashida
+      _ Kashida
       </button>
       <span className="paragraph-divider" />
       <button disabled={!!disabled} onClick={() => indent(-24)} title="Reduce indentation from the paragraph’s starting edge">Decrease indent</button>

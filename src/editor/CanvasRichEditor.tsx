@@ -1,3 +1,4 @@
+import { FONTS, getFont } from "../lib/font";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { transliterate } from "./phonetic";
@@ -32,6 +33,8 @@ interface CharStyle {
     underline: boolean;
     color: string;
     fontSize: number;
+    fontFamily: string;
+    fontKey: string;
 }
 
 interface DomTextSegment {
@@ -48,6 +51,8 @@ interface BidiRun {
     dir: Dir;
     paraOffset: number;
     globalStart: number;
+    fontFamily: string;
+    fontKey: string;
 }
 
 interface DomParagraph {
@@ -62,6 +67,8 @@ interface DomParagraph {
     listDepth: number;
     listType: "none" | "ordered" | "unordered";
     listMarker: string;
+    blockEl?: HTMLElement;
+    effectiveFontSize: number;
 }
 
 interface PositionedGlyph extends GlyphPath {
@@ -103,9 +110,28 @@ function seedHtml(text: string): string {
 }
 
 function placeCaretAtEnd(el: HTMLElement) {
+    const blockSel = "div,p,li,h1,h2,h3,h4,h5,h6,blockquote";
+    const allBlocks = Array.from(el.querySelectorAll<HTMLElement>(blockSel));
+    const leafBlocks = allBlocks.filter(
+        (b) => !Array.from(b.children).some((c) => c.matches(blockSel))
+    );
+    const target = leafBlocks[leafBlocks.length - 1] || el;
+
+    const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+    let lastText: Text | null = null;
+    let n: Text | null;
+    while ((n = walker.nextNode() as Text | null)) {
+        if (n.nodeValue && n.nodeValue.length > 0) lastText = n;
+    }
+
     const range = document.createRange();
-    range.selectNodeContents(el);
-    range.collapse(false);
+    if (lastText) {
+        range.setStart(lastText, lastText.nodeValue!.length);
+    } else {
+        range.selectNodeContents(target);
+        range.collapse(false);
+    }
+    range.collapse(true);
     const sel = window.getSelection();
     sel?.removeAllRanges();
     sel?.addRange(range);
@@ -159,7 +185,8 @@ function isStrongLtrChar(ch: string): boolean {
 function splitBidiRuns(
     text: string,
     baseDir: Dir,
-    paraGlobalStart: number
+    paraGlobalStart: number,
+    charStyles: CharStyle[]
 ): BidiRun[] {
     if (!text) return [];
 
@@ -207,12 +234,19 @@ function splitBidiRuns(
 
     for (let i = 0; i < chars.length; i++) {
         const ch = chars[i];
-        if (dirs[i] !== currentDir && currentText.length > 0) {
+        const currentFamily = charStyles[i - 1]?.fontFamily || "";
+        const nextFamily = charStyles[i]?.fontFamily || "";
+        if (
+            (dirs[i] !== currentDir || nextFamily !== currentFamily) &&
+            currentText.length > 0
+        ) {
             runs.push({
                 text: currentText,
                 dir: currentDir,
                 paraOffset: runStartUtf16,
                 globalStart: paraGlobalStart + runStartUtf16,
+                fontFamily: charStyles[runStartUtf16]?.fontFamily || "Noto Nastaliq Urdu",
+                fontKey: charStyles[runStartUtf16]?.fontKey || "noto-nastaliq",
             });
             runStartUtf16 = utf16Cursor;
             currentText = ch;
@@ -229,6 +263,8 @@ function splitBidiRuns(
             dir: currentDir,
             paraOffset: runStartUtf16,
             globalStart: paraGlobalStart + runStartUtf16,
+            fontFamily: charStyles[runStartUtf16]?.fontFamily || "Noto Nastaliq Urdu",
+            fontKey: charStyles[runStartUtf16]?.fontKey || "noto-nastaliq",
         });
     }
 
@@ -242,6 +278,8 @@ function resolveElementStyle(el: Element | null, base: CharStyle): CharStyle {
     let underline = base.underline;
     let color = base.color;
     let fontSize = base.fontSize;
+    let fontFamily = base.fontFamily;
+    let fontKey = base.fontKey;
 
     const chain: Element[] = [];
     let cur: Element | null = el;
@@ -277,13 +315,24 @@ function resolveElementStyle(el: Element | null, base: CharStyle): CharStyle {
                 const parsed = parseFloat(s.fontSize);
                 if (Number.isFinite(parsed) && parsed > 0) fontSize = parsed;
             }
+            // Font-family: must be INSIDE the `if (s)` block (was mistakenly placed outside the function)
+            if (s.fontFamily) {
+                const first = s.fontFamily.split(",")[0].trim().replace(/^["']|["']$/g, "");
+                if (first) {
+                    const found = FONTS.find((f) => f.cssFamily === first);
+                    if (found) {
+                        fontFamily = found.cssFamily;
+                        fontKey = found.key;
+                    }
+                }
+            }
         }
         if (tag === "FONT" && htmlEl.getAttribute("color")) {
             color = htmlEl.getAttribute("color")!;
         }
     }
 
-    return { bold, italic, underline, color, fontSize };
+    return { bold, italic, underline, color, fontSize, fontFamily, fontKey };
 }
 
 function parseEditorDom(
@@ -303,6 +352,7 @@ function parseEditorDom(
     const paragraphs: DomParagraph[] = [];
     const segments: DomTextSegment[] = [];
     let globalCursor = 0;
+    let prevBlockLastCharSize: number | null = null;   // NEW
 
     blocks.forEach((block, paraIndex) => {
         const paraStart = globalCursor;
@@ -375,19 +425,44 @@ function parseEditorDom(
             paraText += value;
             globalCursor = segEnd;
         }
-
+        // Font-size inheritance: if this block has NO explicit font size anywhere
+        // (all chars at base), inherit from previous block's last char size.
+        // Fixes: Enter after styled paragraph/list resetting size to frame default.
+        const blockHasExplicitSize = charStyles.some(
+            (cs) => Math.abs(cs.fontSize - baseStyle.fontSize) > 0.5
+        );
+        if (
+            !blockHasExplicitSize &&
+            prevBlockLastCharSize !== null &&
+            charStyles.length > 0
+        ) {
+            for (let i = 0; i < charStyles.length; i++) {
+                charStyles[i].fontSize = prevBlockLastCharSize;
+            }
+        }
+        // Compute effective font size for this block (inherits if all base)
+        let effectiveFontSize = baseStyle.fontSize;
+        if (charStyles.length > 0) {
+            effectiveFontSize = charStyles[0].fontSize;
+        } else if (prevBlockLastCharSize !== null) {
+            effectiveFontSize = prevBlockLastCharSize;
+        }
+        // Propagate to next block (even empty blocks pass inheritance forward)
+        prevBlockLastCharSize = effectiveFontSize;
         paragraphs.push({
             index: paraIndex,
+            effectiveFontSize,
             text: paraText,
             dir: paraDir,
             align: blockAlign,
             globalStart: paraStart,
             globalEnd: globalCursor,
             charStyles,
-            runs: splitBidiRuns(paraText, paraDir, paraStart),
+            runs: splitBidiRuns(paraText, paraDir, paraStart, charStyles),
                         listDepth,
                         listType,
                         listMarker,
+                        blockEl: block,
         });
 
         if (paraIndex < blocks.length - 1) globalCursor += 1;
@@ -403,23 +478,35 @@ function domPointToGlobalOffset(
     segments: DomTextSegment[],
     paragraphs: DomParagraph[]
 ): number {
+    // Host-level selection fallback (Ctrl+A uses selectNodeContents(host))
+    if (container === host) {
+        if (offset === 0) return 0;
+        const lastPara = paragraphs[paragraphs.length - 1];
+        return lastPara ? lastPara.globalEnd : 0;
+    }
+
+    // 1. Direct hit on a text segment
     if (container.nodeType === Node.TEXT_NODE) {
         const seg = segments.find((s) => s.node === container);
         if (seg) return Math.min(seg.globalEnd, seg.globalStart + offset);
     }
 
-    const block =
-    container === host
-    ? host.children[Math.min(offset, Math.max(0, host.children.length - 1))]
-    : (container as Element).closest?.("div,p,li,h1,h2,h3,h4,h5,h6");
-
-    if (block) {
-        const idx = Array.from(host.children).indexOf(block);
-        if (idx >= 0 && paragraphs[idx]) {
-            return offset === 0 ? paragraphs[idx].globalStart : paragraphs[idx].globalEnd;
+    // 2. Element-level cursor: find enclosing block, then match paragraph by blockEl
+    const elem =
+    container.nodeType === Node.TEXT_NODE
+    ? (container as Text).parentElement
+    : (container as Element);
+    const closestBlock = elem?.closest?.(
+        "div,p,li,h1,h2,h3,h4,h5,h6,blockquote"
+    );
+    if (closestBlock) {
+        const para = paragraphs.find((p) => p.blockEl === closestBlock);
+        if (para) {
+            return offset === 0 ? para.globalStart : para.globalEnd;
         }
     }
 
+    // 3. Fallback
     return paragraphs[paragraphs.length - 1]?.globalEnd ?? 0;
 }
 
@@ -476,7 +563,7 @@ function wrapParagraphRuns(
     rightEdgeX: number,
     startingBaselineY: number,
     lineHeightPx: number
-):  [] {
+): VisualLine[] {
     const indentPx = para.listDepth * (baseStyle.fontSize * 1.1);
     const effMaxWidth = Math.max(20, maxLineWidth - indentPx);
     const effPaddingX = para.dir === "ltr" ? paddingX + indentPx : paddingX;
@@ -756,6 +843,7 @@ export function CanvasRichEditor({
 
     const visualLinesRef = useRef<VisualLine[]>([]);
     const canvasSelectionRectRef = useRef<DOMRect | null>(null);
+    const lastJustifyKeyRef = useRef<string>("");
     const isDraggingRef = useRef(false);
     const dragAnchorGlobalRef = useRef(0);
 
@@ -775,6 +863,8 @@ export function CanvasRichEditor({
         underline: String(style.textDecoration || "").includes("underline"),
         color: String(style.color || "#1a1714"),
         fontSize: baseFontSize,
+        fontFamily: getFont(fontKey || "noto-nastaliq").cssFamily,
+        fontKey: fontKey || "noto-nastaliq",
     };
 
     useEffect(() => {
@@ -809,6 +899,47 @@ export function CanvasRichEditor({
             delete host.__canvasSelectionRect;
         };
     }, []);
+
+    useEffect(() => {
+        const host = hostRef.current as
+        | (HTMLDivElement & { __harfsazEffectiveFontSize?: () => number | null })
+        | null;
+        if (!host) return;
+
+        host.__harfsazEffectiveFontSize = (): number | null => {
+            const el = hostRef.current;
+            if (!el) return null;
+            const sel = window.getSelection();
+            if (!sel || sel.rangeCount === 0) return null;
+            const range = sel.getRangeAt(0);
+            if (!el.contains(range.startContainer)) return null;
+
+            const { paragraphs, segments } = parseEditorDom(
+                el,
+                dir,
+                lang,
+                baseCharStyle,
+                overrideAlign
+            );
+            const headOff = domPointToGlobalOffset(
+                el,
+                range.startContainer,
+                range.startOffset,
+                segments,
+                paragraphs
+            );
+            for (const p of paragraphs) {
+                if (headOff >= p.globalStart && headOff <= p.globalEnd) {
+                    return p.effectiveFontSize ?? null;
+                }
+            }
+            return null;
+        };
+
+        return () => {
+            delete host.__harfsazEffectiveFontSize;
+        };
+    }, [dir, lang, overrideAlign, baseCharStyle.fontSize]);
 
     useEffect(() => {
         const el = hostRef.current;
@@ -935,7 +1066,7 @@ export function CanvasRichEditor({
                 ? invoke<GlyphPath[]>("get_shaped_glyph_paths", {
                     text: run.text,
                     dir: run.dir,
-                    fontKey,
+                    fontKey: run.fontKey,
                 })
                 : Promise.resolve([])
                 )
@@ -1071,14 +1202,19 @@ export function CanvasRichEditor({
                         if (before.endsWith("\u00A0\u00A0\u00A0\u00A0")) {
                             e.preventDefault();
                             e.stopPropagation();
-                            txt.deleteData(r.startOffset - 4, 4);
-                            const newPos = r.startOffset - 4;
-                            r.setStart(txt, newPos);
-                            r.setEnd(txt, newPos);
+                            // Save offset BEFORE deleteData — live range adjusts after delete
+                            const oldOffset = r.startOffset;
+                            const newPos = Math.max(0, oldOffset - 4);
+                            txt.deleteData(newPos, 4);
+                            // Use a FRESH range (not the live one) to avoid live-adjust quirks
+                            const freshRange = document.createRange();
+                            freshRange.setStart(txt, newPos);
+                            freshRange.collapse(true);
                             sel.removeAllRanges();
-                            sel.addRange(r);
+                            sel.addRange(freshRange);
                             emit();
                             syncSelectionFromDom();
+                            return;
                         }
                     }
                 }
@@ -1087,7 +1223,6 @@ export function CanvasRichEditor({
             // Enter in a list item:
             // - If item is empty -> exit list (create paragraph after)
             // - If item has text at cursor end -> create new empty li (browser default)
-            // We intercept ONLY the "exit" case to keep others native.
             if (e.key === "Enter" && !e.shiftKey && !isMod) {
                 const sel = window.getSelection();
                 if (sel && sel.rangeCount > 0 && sel.isCollapsed) {
@@ -1099,39 +1234,65 @@ export function CanvasRichEditor({
                     : (startNode as Element);
                     const li = startEl?.closest?.("li");
                     if (li) {
-                        const liText = (li.textContent || "").trim();
+                        const liText = (li.textContent || "").replace(/[\s\u00A0\u200B]/g, "");
                         if (liText === "") {
                             e.preventDefault();
                             e.stopPropagation();
 
+                            const host = hostRef.current;
                             const ol = li.parentElement;
                             const container = ol?.parentElement;
-                            if (!ol || !container) return;
+                            if (!host || !ol || !container) return;
 
-                            // Remove the empty li first
+                            // Decide BEFORE removing li whether ol will become empty
+                            const olWillBeEmpty = ol.children.length <= 1;
+
+                            // Remove the empty li
                             li.remove();
 
-                            // Create an empty paragraph
+                            // Create new paragraph with an EXPLICIT empty text node
+                            // (WebKit cursor placement requires a text node, not just <br>)
                             const div = document.createElement("div");
+                            const emptyTextNode = document.createTextNode("\u200B"); // ZWSP ensures valid cursor
+                            div.appendChild(emptyTextNode);
                             div.appendChild(document.createElement("br"));
 
-                            // If the list is now empty, replace the whole list with the paragraph
-                            if (ol.children.length === 0) {
+                            if (olWillBeEmpty) {
                                 container.replaceChild(div, ol);
                             } else {
-                                // Insert right after the list
                                 container.insertBefore(div, ol.nextSibling);
                             }
 
-                            // Move the caret into the new paragraph
+                            // Refocus host (focus may drift during DOM surgery)
+                            host.focus({ preventScroll: true });
+
+                            // Place caret inside the emptyTextNode (not on div element)
                             const newRange = document.createRange();
-                            newRange.setStart(div, 0);
+                            newRange.setStart(emptyTextNode, 1); // after ZWSP, at end of empty text
                             newRange.collapse(true);
                             sel.removeAllRanges();
                             sel.addRange(newRange);
 
                             emit();
-                            syncSelectionFromDom();
+
+                            // Fallback: after React re-render, if selection drifted away from our div, re-assert
+                            requestAnimationFrame(() => {
+                                const host2 = hostRef.current;
+                                if (!host2 || !div.contains(document.activeElement)) return;
+                                const sel2 = window.getSelection();
+                                if (!sel2 || sel2.rangeCount === 0) return;
+                                const cur = sel2.getRangeAt(0);
+                                if (div.contains(cur.startContainer)) return; // good, cursor is in div
+
+                                // Otherwise force it back
+                                const r2 = document.createRange();
+                                r2.setStart(emptyTextNode, 1);
+                                r2.collapse(true);
+                                sel2.removeAllRanges();
+                                sel2.addRange(r2);
+                                syncSelectionFromDom();
+                            });
+
                             return;
                         }
                     }
@@ -1205,49 +1366,6 @@ export function CanvasRichEditor({
         return () => clearInterval(timer);
     }, [isFocused, readOnly, selectionRange]);
 
-    // Optional Kashida justification per non-last justified line
-    useEffect(() => {
-        if (!kashida) {
-            setJustifiedLinesMap({});
-            return;
-        }
-        let isStale = false;
-        const targets = visualLinesRef.current.filter(
-            (l) =>
-            l.align === "justify" &&
-            !l.isLastLineOfPara &&
-            l.dir === "rtl" &&
-            l.linePlainText.trim().length > 0
-        );
-
-        Promise.all(
-            targets.map((l) =>
-            invoke<JustifiedLineResult>("justify_line_with_kashida", {
-                text: l.linePlainText,
-                dir: l.dir,
-                fontSize: baseFontSize,
-                targetWidthPx: l.maxLineWidth,
-                fontKey,
-                maxTatweelsPerWord: 4,
-            }).then((res) => ({
-                key: `${l.paraIndex}:${l.lineIndexInPara}:${l.linePlainText}`,
-                res,
-            }))
-            )
-        )
-        .then((entries) => {
-            if (isStale) return;
-            const map: Record<string, JustifiedLineResult> = {};
-            for (const e of entries) map[e.key] = e.res;
-            setJustifiedLinesMap(map);
-        })
-        .catch(() => {});
-
-        return () => {
-            isStale = true;
-        };
-    }, [shapedState, kashida, baseFontSize, fontKey, size.width]);
-
     // Main Canvas Draw Loop
     useEffect(() => {
         const canvas = canvasRef.current;
@@ -1307,6 +1425,55 @@ export function CanvasRichEditor({
         });
 
         visualLinesRef.current = allLines;
+        // Justify/Kashida: invoke AFTER visualLinesRef is fresh (avoids timing bug
+        // where a separate useEffect ran before the draw effect updated the ref).
+        if (kashida) {
+            const paraLineCount = new Map<number, number>();
+            for (const l of allLines) {
+                paraLineCount.set(l.paraIndex, (paraLineCount.get(l.paraIndex) ?? 0) + 1);
+            }
+            const targets = allLines.filter(
+                (l) =>
+                l.align === "justify" &&
+                l.dir === "rtl" &&
+                l.linePlainText.trim().length > 0 &&
+                (!l.isLastLineOfPara || (paraLineCount.get(l.paraIndex) ?? 0) === 1)
+            );
+            const key = targets
+            .map(
+                (l) =>
+                `${l.paraIndex}:${l.lineIndexInPara}:${l.linePlainText}:${l.maxLineWidth}`
+            )
+            .join("|");
+            if (targets.length === 0) {
+                if (Object.keys(justifiedLinesMap).length > 0) {
+                    setJustifiedLinesMap({});
+                }
+            } else if (key !== lastJustifyKeyRef.current) {
+                lastJustifyKeyRef.current = key;
+                Promise.all(
+                    targets.map((l) =>
+                    invoke<JustifiedLineResult>("justify_line_with_kashida", {
+                        text: l.linePlainText,
+                        dir: l.dir,
+                        fontSize: baseFontSize,
+                        targetWidthPx: l.maxLineWidth,
+                        fontKey,
+                        maxTatweelsPerWord: 4,
+                    }).then((res) => ({
+                        key: `${l.paraIndex}:${l.lineIndexInPara}:${l.linePlainText}`,
+                        res,
+                    }))
+                    )
+                )
+                .then((entries) => {
+                    const map: Record<string, JustifiedLineResult> = {};
+                    for (const e of entries) map[e.key] = e.res;
+                    setJustifiedLinesMap(map);
+                })
+                .catch(() => {});
+            }
+        }
         const { from, to, head, empty } = selectionRange;
 
         // Pass A: Selection highlight + Canvas DOMRect for SelectionMenu
@@ -1356,7 +1523,12 @@ export function CanvasRichEditor({
                 const indentPx = line.listDepth * (baseFontSize * 1.1);
                 ctx.save();
                 ctx.fillStyle = baseCharStyle.color;
-                ctx.font = `${Math.round(baseFontSize * 0.72)}px sans-serif`;
+                const markerBold =
+                baseCharStyle.bold ||
+                (line.glyphs.length > 0 && line.glyphs.every((g) => g.style.bold));
+                ctx.font = `${markerBold ? "bold " : ""}${Math.round(
+                    baseFontSize * 0.72
+                )}px sans-serif`;
                 ctx.textAlign = line.dir === "rtl" ? "left" : "right";
                 const markerX =
                 line.dir === "rtl"
@@ -1439,12 +1611,21 @@ export function CanvasRichEditor({
         if (!readOnly && isFocused && caretVisible && empty && allLines.length > 0) {
             let targetLine = allLines[allLines.length - 1];
             for (const line of allLines) {
-                if (head >= line.startGlobal && head <= line.endGlobal) {
+                // Strict-interior match: at boundary head=line2.startGlobal, line1 must not match
+                if (head >= line.startGlobal && head < line.endGlobal) {
+                    targetLine = line;
+                    break;
+                }
+                // Allow head === endGlobal ONLY on last line of paragraph (text end)
+                if (
+                    line.isLastLineOfPara &&
+                    head >= line.startGlobal &&
+                    head <= line.endGlobal
+                ) {
                     targetLine = line;
                     break;
                 }
             }
-
             let caretX = targetLine.startX;
             for (const g of targetLine.glyphs) {
                 const shouldAdvance =
@@ -1452,11 +1633,19 @@ export function CanvasRichEditor({
                 if (shouldAdvance) caretX += g.advancePx;
             }
 
+            let cursorFontSize = baseFontSize;
+            for (const para of shapedState.paragraphs) {
+                if (head >= para.globalStart && head <= para.globalEnd) {
+                    cursorFontSize = para.effectiveFontSize ?? baseFontSize;
+                    break;
+                }
+            }
+
             ctx.strokeStyle = "#2563eb";
             ctx.lineWidth = 2;
             ctx.beginPath();
-            ctx.moveTo(caretX, targetLine.baselineY - baseFontSize * 0.85);
-            ctx.lineTo(caretX, targetLine.baselineY + baseFontSize * 0.45);
+            ctx.moveTo(caretX, targetLine.baselineY - cursorFontSize * 0.85);
+            ctx.lineTo(caretX, targetLine.baselineY + cursorFontSize * 0.45);
             ctx.stroke();
         }
     }, [
