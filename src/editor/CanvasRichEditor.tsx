@@ -635,6 +635,7 @@ function wrapParagraphRuns(
                 isSpace,
                 minPos,
                 maxPos,
+                runIdx,
             });
             currentChunk = [];
             currentChunkText = "";
@@ -668,6 +669,7 @@ function wrapParagraphRuns(
                     isSpace: true,
                     minPos: positioned.globalPos,
                     maxPos: positioned.globalPos,
+                    runIdx,
                 });
             } else {
                 currentChunk.push(positioned);

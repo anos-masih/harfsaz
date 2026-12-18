@@ -1,6 +1,6 @@
 import { SharedDocument } from "./components/SharedDocument";
 import { WebWorkspace } from "./components/WebWorkspace";
-import { DesktopWorkspace } from "./components/DesktopWorkspace";
+import { LocalWorkspace } from "./components/LocalWorkspace";
 import { isTauri } from "./lib/tauri";
 import { CollapseRight as PanelRightClose } from "./components/ui/icons";
 import { MenuBar } from "./components/MenuBar";
@@ -28,7 +28,7 @@ import { useShortcuts } from "./lib/shortcuts";
 export function App() {
   const share = !isTauri() ? new URLSearchParams(window.location.search).get("share") : null;
   if (share) return <SharedDocument token={share}/>;
-  return isTauri() ? <DesktopWorkspace><Editor /></DesktopWorkspace> : <WebWorkspace><Editor /></WebWorkspace>;
+  return isTauri() ? <LocalWorkspace><Editor /></LocalWorkspace> : <WebWorkspace><Editor /></WebWorkspace>;
 }
 
 function Editor() {
@@ -46,49 +46,49 @@ function Editor() {
 
   return (
     <TooltipProvider delayDuration={300}>
-      <div className="editor-shell flex h-full flex-col" dir="ltr">
-        <a href="#document-canvas" className="sr-only focus:not-sr-only">Skip to document</a>
-        <MenuBar />
-        <Toolbar />
-        <ParagraphBar />
-        {showObjectBar && <ObjectBar />}
-        <FindReplace />
+    <div className="editor-shell flex h-full flex-col" dir="ltr">
+    <a href="#document-canvas" className="sr-only focus:not-sr-only">Skip to document</a>
+    <MenuBar />
+    <Toolbar />
+    <ParagraphBar />
+    {showObjectBar && <ObjectBar />}
+    <FindReplace />
 
-        <div className="flex min-h-0 flex-1">
-          <Toolbox />
+    <div className="flex min-h-0 flex-1">
+    <Toolbox />
 
-          {/* Canvas column: view bar + scrollable page area */}
-          <div className="relative flex min-w-0 flex-1 flex-col">
-            <ViewBar />
-            <main id="document-canvas" tabIndex={-1} aria-label="Document canvas" className="canvas-workspace relative flex-1 overflow-auto bg-paper-edge">
-              <CanvasStage pages={pages} />
+    {/* Canvas column: view bar + scrollable page area */}
+    <div className="relative flex min-w-0 flex-1 flex-col">
+    <ViewBar />
+    <main id="document-canvas" tabIndex={-1} aria-label="Document canvas" className="canvas-workspace relative flex-1 overflow-auto bg-paper-edge">
+    <CanvasStage pages={pages} />
 
-            </main>
-          </div>
+    </main>
+    </div>
 
-          {/* Collapsible AI panel */}
-          <div hidden={!aiOpen} className="assistant-host" style={{ display: aiOpen ? undefined : "none" }}>
-            <div className="relative flex h-full w-full flex-col bg-surface">
-              <button
-                onClick={toggleAi}
-                title="Close writing assistant" aria-label="Close writing assistant"
-                className="absolute left-2 top-2.5 z-10 rounded-md p-1 text-ink-soft hover:bg-paper-edge"
-              >
-                <PanelRightClose size={18} />
-              </button>
-              <AiPanel />
-            </div>
-          </div>
-        </div>
+    {/* Collapsible AI panel */}
+    <div hidden={!aiOpen} className="assistant-host" style={{ display: aiOpen ? undefined : "none" }}>
+    <div className="relative flex h-full w-full flex-col bg-surface">
+    <button
+    onClick={toggleAi}
+    title="Close writing assistant" aria-label="Close writing assistant"
+    className="absolute left-2 top-2.5 z-10 rounded-md p-1 text-ink-soft hover:bg-paper-edge"
+    >
+    <PanelRightClose size={18} />
+    </button>
+    <AiPanel />
+    </div>
+    </div>
+    </div>
 
-        <StatusBar />
-        <PrintDialog />
-        <UpgradeDialog />
-        <SettingsDialog />
-        <OcrDialog />
-        <KeyboardHelp />
-        <SelectionMenu />
-      </div>
+    <StatusBar />
+    <PrintDialog />
+    <UpgradeDialog />
+    <SettingsDialog />
+    <OcrDialog />
+    <KeyboardHelp />
+    <SelectionMenu />
+    </div>
     </TooltipProvider>
   );
 }
@@ -101,33 +101,33 @@ function CanvasStage({ pages }: { pages: ReturnType<typeof useDoc.getState>["pag
 
   return (
     <div className="canvas-stage flex min-w-full w-max flex-col items-center gap-0 px-8 py-6">
-      <div style={{ width: pageW * zoom }}>
-        <Ruler pageWidth={pageW} />
-      </div>
+    <div style={{ width: pageW * zoom }}>
+    <Ruler pageWidth={pageW} />
+    </div>
 
-      {pages.map((page, i) => (
-        <div key={page.id} className="flex flex-col items-center">
-          <div
-            style={{ width: page.width * zoom, height: page.height * zoom }}
-            className="mt-3"
-            onMouseDown={() => setActivePage(page.id)}
-          >
-            <div
-              style={{
-                transform: `scale(${zoom})`,
-                transformOrigin: "top left",
-                width: page.width,
-                height: page.height,
-              }}
-            >
-              <PageCanvas page={page} />
-            </div>
-          </div>
-          <div className="mt-1 text-[11px] text-ink-soft">
-            Page {i + 1} of {pages.length}
-          </div>
-        </div>
-      ))}
+    {pages.map((page, i) => (
+      <div key={page.id} className="flex flex-col items-center">
+      <div
+      style={{ width: page.width * zoom, height: page.height * zoom }}
+      className="mt-3"
+      onMouseDown={() => setActivePage(page.id)}
+      >
+      <div
+      style={{
+        transform: `scale(${zoom})`,
+                             transformOrigin: "top left",
+                             width: page.width,
+                             height: page.height,
+      }}
+      >
+      <PageCanvas page={page} />
+      </div>
+      </div>
+      <div className="mt-1 text-[11px] text-ink-soft">
+      Page {i + 1} of {pages.length}
+      </div>
+      </div>
+    ))}
     </div>
   );
 }
