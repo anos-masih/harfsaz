@@ -74,7 +74,7 @@ export function sanitizeStoredHtml(html: string | undefined): string | undefined
       continue;
     }
     for (const attribute of Array.from(el.attributes)) {
-      if (!ALLOWED_ATTRS.has(attribute.name)) el.removeAttribute(attribute.name);
+      if ((!ALLOWED_ATTRS.has(attribute.name) && !attribute.name.startsWith("data-marker-"))) el.removeAttribute(attribute.name);
     }
 
     const style = (el as HTMLElement).style;
