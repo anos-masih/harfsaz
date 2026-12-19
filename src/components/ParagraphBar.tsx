@@ -1,3 +1,5 @@
+import { aiProofreadInline } from "../lib/tauri";
+import { useSuggestions } from "../lib/suggestions";
 import { isAllPagesSelected } from "../editor/CanvasRichEditor";
 import { invoke } from "@tauri-apps/api/core";
 import { tableHtml, editTable } from "../editor/publishing";
@@ -480,6 +482,29 @@ import { defaultNumerals, editorForFrame, formatList, NumeralStyle, PARAGRAPH_ST
           <option value={" "}>Non-breaking space</option>
         </optgroup>
         </select>
+        <span className="paragraph-divider" />
+        <button
+          type="button"
+          disabled={!!disabled}
+          title="Run AI Urdu spellcheck & grammar check directly on this frame"
+          onClick={async () => {
+            if (!sel) return;
+            const text = (sel.frame.text || "").trim();
+            if (!text) return;
+            const store = useSuggestions.getState();
+            store.setLoading(true);
+            try {
+              const res = await aiProofreadInline(text);
+              store.setForFrame(sel.frame.id, sel.frame.text || "", res.corrections);
+            } catch (err) {
+              window.alert("AI Spellcheck failed — AI Settings check karein.\n" + String(err));
+            } finally {
+              store.setLoading(false);
+            }
+          }}
+        >
+          Spellcheck
+        </button>
         </div>
     );
   }

@@ -24,7 +24,8 @@ export function SuggestionLayer({
   /** Apply a single accepted correction: replace [start,end) with suggestion. */
   onApply: (start: number, end: number, suggestion: string) => void;
 }) {
-  const items = useSuggestions((s) => s.items.filter((i) => i.frameId === frameId));
+  const allItems = useSuggestions((s) => s.items);
+  const items = allItems.filter((i) => i.frameId === frameId);
   const activeId = useSuggestions((s) => s.activeId);
   const setActive = useSuggestions((s) => s.setActive);
   const remove = useSuggestions((s) => s.remove);
@@ -51,15 +52,17 @@ export function SuggestionLayer({
         {active && (
           <span
             dir="rtl"
-            className="absolute right-0 top-full z-20 mt-1 flex w-max max-w-[280px] flex-col gap-2 rounded-lg border border-line bg-surface p-3 text-right shadow-harfsaz"
+            style={{ fontFamily: '"Noto Naskh Arabic", "Amiri", system-ui, sans-serif' }} className="absolute right-0 top-full z-20 mt-2 flex w-max min-w-[200px] max-w-[340px] flex-col gap-2.5 rounded-lg border border-line bg-surface p-3.5 text-right shadow-harfsaz"
             onClick={(e) => e.stopPropagation()}
           >
             <span className="flex items-center justify-between gap-3 font-ui text-[11px] text-ink-soft">
               <span className="rounded bg-paper-edge px-1.5 py-0.5">{sug.reason}</span>
               <span>تجویز</span>
             </span>
-            <span className="font-nastaliq text-lg leading-relaxed text-ink">
-              {sug.suggestion}
+            <span style={{ fontFamily: '"Noto Naskh Arabic", "Amiri", system-ui, sans-serif', lineHeight: 2.0 }} className="flex items-center justify-end gap-2 text-[20px] font-medium text-ink">
+              <span className="text-red-600/80 line-through">{sug.original}</span>
+              <span className="text-xs text-ink-soft">←</span>
+              <span className="font-semibold text-emerald-700">{sug.suggestion}</span>
             </span>
             <span className="flex justify-end gap-2 font-ui">
               <button

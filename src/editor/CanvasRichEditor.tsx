@@ -61,6 +61,8 @@ interface DomParagraph {
     listDepth: number;
     listType: "none" | "ordered" | "unordered";
     listMarker: string;
+    markerScale: number;
+    listEl?: HTMLElement;
     blockEl?: HTMLElement;
     effectiveFontSize: number;
 }
@@ -90,6 +92,8 @@ interface VisualLine {
     align: AlignType;
     listDepth: number;
     listMarker: string;
+    markerScale: number;
+    listEl?: HTMLElement;
 }
 
 const encoder = new TextEncoder();
@@ -360,12 +364,15 @@ function parseEditorDom(
         let listDepth = 0;
         let listType: "none" | "ordered" | "unordered" = "none";
         let listMarker = "";
+        let listEl: HTMLElement | undefined = undefined;
+        let markerScale = 1;
 
         if (block.tagName === "LI") {
             let cur: HTMLElement | null = block.parentElement;
             while (cur && cur !== host) {
                 if (cur.tagName === "UL" || cur.tagName === "OL") {
                     if (listDepth === 0) {
+                        listEl = cur;
                         listType = cur.tagName === "OL" ? "ordered" : "unordered";
                         if (listType === "ordered") {
                             const startAttr = parseInt(cur.getAttribute("start") || "1", 10) || 1;
@@ -373,10 +380,26 @@ function parseEditorDom(
                                 (c) => c.tagName === "LI"
                             );
                             const itemIdx = siblings.indexOf(block);
-                            listMarker = `${formatListNumber(
-                                startAttr + Math.max(0, itemIdx),
-                                                             lang
-                            )}.`;
+                            const num = startAttr + Math.max(0, itemIdx);
+                            const lst = (cur.style?.listStyleType || "").toLowerCase();
+                            const formatted =
+                                lst === "decimal"
+                                    ? String(num)
+                                    : lst === "arabic-indic"
+                                    ? String(num).replace(/\d/g, (d) => "٠١٢٣٤٥٦٧٨٩"[Number(d)])
+                                    : lst === "persian"
+                                    ? String(num).replace(/\d/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[Number(d)])
+                                    : formatListNumber(num, lang);
+                            listMarker = `${formatted}.`;
+                            if (!cur.getAttribute("data-marker-scale") && lst === "decimal") {
+                                markerScale = 0.78;
+                            }
+                        }
+                    }
+                    if (listDepth === 1 || markerScale === 1) {
+                        const rawScale = parseFloat(cur.getAttribute("data-marker-scale") || "");
+                        if (Number.isFinite(rawScale) && rawScale > 0.3 && rawScale <= 2.5) {
+                            markerScale = rawScale;
                         }
                     }
                     listDepth++;
@@ -457,6 +480,8 @@ function parseEditorDom(
                         listDepth,
                         listType,
                         listMarker,
+                        markerScale,
+                        listEl,
                         blockEl: block,
         });
 
@@ -589,6 +614,8 @@ function wrapParagraphRuns(
                 align: para.align,
                 listDepth: para.listDepth,
                 listMarker: para.listMarker,
+                markerScale: para.markerScale,
+                listEl: para.listEl,
             },
         ];
     }
@@ -772,6 +799,8 @@ function wrapParagraphRuns(
                                    align: para.align,
                                    listDepth: para.listDepth,
                                    listMarker: para.listMarker,
+                                   markerScale: para.markerScale,
+                                   listEl: para.listEl,
         };
     });
 }
@@ -779,6 +808,79 @@ function wrapParagraphRuns(
 // Document-wide "All pages selected" pub/sub (Ctrl+A)
 let allPagesSelectedGlobal = false;
 export function isAllPagesSelected(): boolean { return allPagesSelectedGlobal; }
+// MS Word-style independent list marker selection (double-click a bullet/number to format via ribbon)
+let selectedMarkerListEl: HTMLElement | null = null;
+const markerListeners = new Set<() => void>();
+function notifyMarkerListeners() {
+    for (const fn of markerListeners) fn();
+}
+export function getSelectedMarkerList(): HTMLElement | null {
+    if (selectedMarkerListEl && !selectedMarkerListEl.isConnected) {
+        selectedMarkerListEl = null;
+    }
+    return selectedMarkerListEl;
+}
+export function subscribeSelectedMarker(fn: () => void): () => void {
+    markerListeners.add(fn);
+    return () => { markerListeners.delete(fn); };
+}
+export function getSelectedMarkerSize(fallbackSize = 18): number | null {
+    const el = getSelectedMarkerList();
+    if (!el) return null;
+    const raw = parseFloat(el.getAttribute("data-marker-font-size") || "");
+    return Number.isFinite(raw) && raw >= 6 ? Math.round(raw) : Math.round(fallbackSize * 0.78);
+}
+export function clearSelectedMarkerList() {
+    if (!selectedMarkerListEl) return;
+    selectedMarkerListEl = null;
+    notifyMarkerListeners();
+}
+export function adjustSelectedMarkerSize(delta: number, fallbackSize = 18): boolean {
+    const el = getSelectedMarkerList();
+    if (!el) return false;
+    const raw = parseFloat(el.getAttribute("data-marker-font-size") || "");
+    const cur = Number.isFinite(raw) && raw >= 6 ? raw : Math.round(fallbackSize * 0.78);
+    const next = Math.max(6, Math.min(200, Math.round(cur + delta)));
+    el.setAttribute("data-marker-font-size", String(next));
+    const editEl = el.closest(".text-frame-edit") as HTMLElement | null;
+    if (editEl) editEl.dispatchEvent(new Event("input", { bubbles: true }));
+    notifyMarkerListeners();
+    return true;
+}
+export function updateSelectedMarkerList(patch: {
+    sizeDelta?: number;
+    fontSize?: number;
+    toggleBold?: boolean;
+    toggleItalic?: boolean;
+    toggleUnderline?: boolean;
+    color?: string;
+}): boolean {
+    const el = getSelectedMarkerList();
+    if (!el) return false;
+    if (typeof patch.fontSize === "number") {
+        el.setAttribute("data-marker-font-size", String(Math.max(8, Math.min(200, Math.round(patch.fontSize)))));
+    }
+    if (patch.toggleBold) {
+        const cur = el.getAttribute("data-marker-bold") === "1";
+        el.setAttribute("data-marker-bold", cur ? "0" : "1");
+    }
+    if (patch.toggleItalic) {
+        const cur = el.getAttribute("data-marker-italic") === "1";
+        el.setAttribute("data-marker-italic", cur ? "0" : "1");
+    }
+    if (patch.toggleUnderline) {
+        const cur = el.getAttribute("data-marker-underline") === "1";
+        el.setAttribute("data-marker-underline", cur ? "0" : "1");
+    }
+    if (patch.color) {
+        el.setAttribute("data-marker-color", patch.color);
+    }
+    const editEl = el.closest(".text-frame-edit") as HTMLElement | null;
+    if (editEl) editEl.dispatchEvent(new Event("input", { bubbles: true }));
+    notifyMarkerListeners();
+    return true;
+}
+
 const allPagesListeners = new Set<(v: boolean) => void>();
 function setAllPagesSelected(next: boolean) {
     if (allPagesSelectedGlobal === next) return;
@@ -924,6 +1026,7 @@ export function CanvasRichEditor({
         state: null, width: 0, fontSize: 0, lh: 0, pt: 0, mt: 0, lines: [],
     });
     const canvasSelectionRectRef = useRef<DOMRect | null>(null);
+    const markerHitboxesRef = useRef<{ x: number; y: number; w: number; h: number; listEl: HTMLElement }[]>([]);
     const overflowTimerRef = useRef<number | null>(null);
     const lastOverflowKeyRef = useRef<string>("");
     const isDraggingRef = useRef(false);
@@ -1450,7 +1553,13 @@ export function CanvasRichEditor({
                 } else {
                     const docStore = useDoc.getState();
                     const activePageId = docStore.activePageId;
-                    const frame = docStore.pages
+                    if (getSelectedMarkerList()) {
+                    if (cmd === "bold") updateSelectedMarkerList({ toggleBold: true });
+                    else if (cmd === "italic") updateSelectedMarkerList({ toggleItalic: true });
+                    else if (cmd === "underline") updateSelectedMarkerList({ toggleUnderline: true });
+                    return;
+                }
+                const frame = docStore.pages
                     .find((p) => p.id === activePageId)
                     ?.frames.find((f) => f.id === frameId);
                     if (frame) {
@@ -1680,27 +1789,61 @@ export function CanvasRichEditor({
         }
         canvasSelectionRectRef.current = nextDomRect;
 
+        markerHitboxesRef.current = [];
         // Pass B: Draw list markers + shaped glyphs (including Kashida display override if active)
         for (const line of allLines) {
             if (line.lineIndexInPara === 0 && line.listDepth > 0 && line.listMarker) {
                 const indentPx = line.listDepth * (baseFontSize * 1.1);
                 ctx.save();
                 ctx.fillStyle = baseCharStyle.color;
-                const markerBold =
-                baseCharStyle.bold ||
-                (line.glyphs.length > 0 && line.glyphs.every((g) => g.style.bold));
+                const mEl = line.listEl;
+                const mBoldAttr = mEl?.getAttribute("data-marker-bold");
+                const markerBold = mBoldAttr != null
+                    ? mBoldAttr === "1"
+                    : baseCharStyle.bold || (line.glyphs.length > 0 && line.glyphs.every((g) => g.style.bold));
+                const markerItalic = mEl?.getAttribute("data-marker-italic") === "1";
+                const markerUnderline = mEl?.getAttribute("data-marker-underline") === "1";
+                const markerColor = mEl?.getAttribute("data-marker-color") || baseCharStyle.color;
+                const mFsAttr = parseFloat(mEl?.getAttribute("data-marker-font-size") || "");
                 const markerBaseFs =
                     line.glyphs.reduce((mx, g) => Math.max(mx, g.style?.fontSize || 0), 0) ||
                     baseFontSize;
-                ctx.font = `${markerBold ? "bold " : ""}${Math.round(
-                    markerBaseFs * 0.95
-                )}px sans-serif`;
+                const finalMarkerFs = Number.isFinite(mFsAttr) && mFsAttr >= 8
+                    ? mFsAttr
+                    : Math.round(markerBaseFs * (line.listMarker.match(/^[0-9]/) ? 0.78 : 0.92));
+                ctx.fillStyle = markerColor;
+                ctx.font = `${markerItalic ? "italic " : ""}${markerBold ? "bold " : ""}${finalMarkerFs}px sans-serif`;
                 ctx.textAlign = line.dir === "rtl" ? "left" : "right";
                 const markerX =
                 line.dir === "rtl"
                 ? rightEdgeX - indentPx + baseFontSize * 0.35
                 : paddingX + indentPx - baseFontSize * 0.35;
+                const mw = Math.max(16, ctx.measureText(line.listMarker).width + 6);
+                const boxX = line.dir === "rtl" ? markerX - 3 : markerX - mw + 3;
+                const boxY = line.baselineY - finalMarkerFs * 0.95;
+                const boxH = finalMarkerFs * 1.2;
+                if (mEl) {
+                    markerHitboxesRef.current.push({ x: boxX, y: boxY, w: mw, h: boxH, listEl: mEl });
+                    if (getSelectedMarkerList() === mEl) {
+                        ctx.save();
+                        ctx.fillStyle = "rgba(37, 99, 235, 0.25)";
+                        ctx.fillRect(boxX, boxY, mw, boxH);
+                        ctx.restore();
+                    }
+                }
                 ctx.fillText(line.listMarker, markerX, line.baselineY);
+                if (markerUnderline) {
+                    const uw = ctx.measureText(line.listMarker).width;
+                    const ux = line.dir === "rtl" ? markerX : markerX - uw;
+                    ctx.save();
+                    ctx.strokeStyle = markerColor;
+                    ctx.lineWidth = Math.max(1, finalMarkerFs / 16);
+                    ctx.beginPath();
+                    ctx.moveTo(ux, line.baselineY + Math.max(1.5, finalMarkerFs * 0.1));
+                    ctx.lineTo(ux + uw, line.baselineY + Math.max(1.5, finalMarkerFs * 0.1));
+                    ctx.stroke();
+                    ctx.restore();
+                }
                 ctx.restore();
             }
 
@@ -1945,6 +2088,28 @@ export function CanvasRichEditor({
         }
 
         const clickedGlobal = hitTestCanvas(e.clientX, e.clientY);
+
+        // Double-click on bullet/number marker: select entire list's markers (MS Word-style)
+        if (e.detail === 2) {
+            const c = canvasRef.current;
+            if (c && markerHitboxesRef.current.length > 0) {
+                const r = c.getBoundingClientRect();
+                const sx = r.width > 0 ? r.width / size.width : 1;
+                const sy = r.height > 0 ? r.height / size.height : 1;
+                const cx = (e.clientX - r.left) / sx;
+                const cy = (e.clientY - r.top) / sy;
+                const hit = markerHitboxesRef.current.find(
+                    (b) => cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h
+                );
+                if (hit) {
+                    e.preventDefault();
+                    selectedMarkerListEl = hit.listEl;
+                    notifyMarkerListeners();
+                    return;
+                }
+            }
+        }
+        if (selectedMarkerListEl) clearSelectedMarkerList();
 
         // Double-click: select word under cursor
         if (e.detail === 2) {

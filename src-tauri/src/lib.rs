@@ -2,6 +2,7 @@
 //! bridge as invokable commands the React frontend can call.
 
 mod account;
+mod spell;
 mod ai;
 mod inpage;
 mod printing;
@@ -237,6 +238,21 @@ fn list_system_fonts() -> Vec<shaper::SystemFontInfo> {
     shaper::list_system_fonts()
 }
 
+#[tauri::command]
+fn spell_status() -> spell::SpellStatus {
+    spell::status()
+}
+
+#[tauri::command]
+fn check_spelling_offline(text: String) -> Vec<spell::SpellIssue> {
+    spell::check_text(&text)
+}
+
+#[tauri::command]
+fn add_word_to_dict(word: String) -> Result<usize, String> {
+    spell::add_user_word(&word)
+}
+
 pub fn run() {
     tauri::Builder::default()
     .plugin(tauri_plugin_dialog::init())
@@ -266,6 +282,9 @@ pub fn run() {
         justify_line_with_kashida,
             apply_kashida_text,
             list_system_fonts,
+            spell_status,
+            check_spelling_offline,
+            add_word_to_dict,
     ])
     .run(tauri::generate_context!())
     .expect("error while running Harfsaz");

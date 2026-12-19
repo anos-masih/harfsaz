@@ -21,7 +21,7 @@ import { LANGUAGES, languagePatch } from "../lib/languages";
 import { editorForFrame, rangeInEditor, selectedParagraphs } from "../editor/paragraphs";
 import { applyTypography, TypographyProperty, TypographyTarget } from "../editor/typography";
 import { applyFormat, applyAlign, queryFormat } from "../editor/format";
-import { isAllPagesSelected } from "../editor/CanvasRichEditor";
+import { isAllPagesSelected, getSelectedMarkerList, updateSelectedMarkerList, adjustSelectedMarkerSize, getSelectedMarkerSize, subscribeSelectedMarker } from "../editor/CanvasRichEditor";
 
 const FONT_OPTIONS: SelectOption[] = FONT_STYLE_ORDER.flatMap((style) =>
 FONTS.filter((f) => f.style === style).map((f) => ({
@@ -118,6 +118,8 @@ function applyPatchToAllPages(
 }
 
 export function Toolbar() {
+  const [, setMarkerTick] = useState(0);
+  useEffect(() => subscribeSelectedMarker(() => setMarkerTick((n) => n + 1)), []);
   const [sysFontOptions, setSysFontOptions] = useState<SelectOption[]>([]);
   useEffect(() => {
     invoke<{ name: string; path: string }[]>("list_system_fonts")
@@ -231,6 +233,7 @@ export function Toolbar() {
 
   const setSize = (n: number) => {
     const size = Math.max(8, Math.min(400, n));
+    if (getSelectedMarkerList()) { updateSelectedMarkerList({ fontSize: size }); return; }
     formatTypography("font-size", `${size}px`, { fontSize: size });
   };
 
@@ -245,6 +248,12 @@ export function Toolbar() {
     cmd: "bold" | "italic" | "underline",
     frameKey: "bold" | "italic" | "underline"
   ) => {
+    if (getSelectedMarkerList()) {
+      if (cmd === "bold") updateSelectedMarkerList({ toggleBold: true });
+      else if (cmd === "italic") updateSelectedMarkerList({ toggleItalic: true });
+      else if (cmd === "underline") updateSelectedMarkerList({ toggleUnderline: true });
+      return;
+    }
     if (isAllPagesSelected()) {
       applyPatchToAllPages({ [frameKey]: !f?.[frameKey] } as Partial<TextFrame>);
       return;
@@ -344,14 +353,14 @@ export function Toolbar() {
     <button
     disabled={dis}
     aria-label="Decrease font size"
-    onClick={() => setSize((current?.size ?? defaults?.fontSize ?? 32) - 2)}
+    onClick={() => { const base = current?.size ?? defaults?.fontSize ?? 18; if (!adjustSelectedMarkerSize(-2, base)) setSize(base - 2); }}
     className="flex h-full w-7 items-center justify-center rounded-l-lg text-ink-soft transition-colors hover:bg-paper-edge hover:text-ink disabled:opacity-45"
     >
     <Minus size={14} />
     </button>
     <MetricInput
     aria-label="Font size"
-    value={current?.size ?? defaults?.fontSize ?? 32}
+    value={getSelectedMarkerSize(current?.size ?? defaults?.fontSize ?? 18) ?? current?.size ?? defaults?.fontSize ?? 18}
     disabled={dis}
     onCommit={setSize}
     className="h-full w-10 border-x border-line bg-transparent text-center text-[13px] font-semibold tabular-nums outline-none disabled:opacity-45 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none"
@@ -359,7 +368,7 @@ export function Toolbar() {
     <button
     disabled={dis}
     aria-label="Increase font size"
-    onClick={() => setSize((current?.size ?? defaults?.fontSize ?? 32) + 2)}
+    onClick={() => { const base = current?.size ?? defaults?.fontSize ?? 18; if (!adjustSelectedMarkerSize(2, base)) setSize(base + 2); }}
     className="flex h-full w-7 items-center justify-center rounded-r-lg text-ink-soft transition-colors hover:bg-paper-edge hover:text-ink disabled:opacity-45"
     >
     <Plus size={14} />
