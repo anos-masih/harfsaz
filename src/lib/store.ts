@@ -187,7 +187,7 @@ function makeFrame(opts?: { fillPage?: boolean }): TextFrame {
     width: fill ? A4.width - MARGIN * 2 : 500,
     height: fill ? A4.height - MARGIN * 2 : 240,
     text: "یہاں اردو متن لکھیں…", // "Write Urdu text here…"
-    fontSize: 32,
+    fontSize: 18,
     fontKey: "noto-nastaliq",
     lang: DEFAULT_LANG,
     dir: "rtl",

@@ -205,7 +205,7 @@ function imageFrame(src: string, w: number, h: number): TextFrame {
     text: "",
     src,
     fit: "contain",
-    fontSize: 32,
+    fontSize: 18,
     fontKey: "noto-nastaliq",
     lang: "ur",
     dir: "rtl",

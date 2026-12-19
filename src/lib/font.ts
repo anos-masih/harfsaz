@@ -111,7 +111,32 @@ export const DEFAULT_FONT_KEY = "noto-nastaliq";
 /** Font keys renamed after the app was renamed; documents may still carry the old key. */
 const LEGACY_KEYS: Record<string, string> = { "qalam-kufi": "harfsaz-kufi" };
 
+
+/** Dynamically register locally installed Urdu fonts so CanvasRichEditor resolves their fontKey. */
+export function registerSystemFonts(list: { name: string; path: string }[]): void {
+  for (const item of list) {
+    const key = `sys:${item.path}`;
+    if (FONTS.some((f) => f.key === key)) continue;
+    FONTS.push({
+      ...FONTS[0],
+      key,
+      label: item.name,
+      cssFamily: item.name,
+    });
+  }
+}
+
 export function getFont(key: string): HarfsazFont {
+  if (key && key.startsWith("sys:")) {
+    const rawName = key.slice(4).split("/").pop() ?? key.slice(4);
+    const label = rawName.replace(/\.(ttf|otf)$/i, "");
+    return {
+      ...FONTS[0],
+      key,
+      label,
+      cssFamily: label,
+    };
+  }
   const k = LEGACY_KEYS[key] ?? key;
   return FONTS.find((f) => f.key === k) ?? FONTS[0];
 }

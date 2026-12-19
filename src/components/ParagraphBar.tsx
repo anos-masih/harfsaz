@@ -1,3 +1,5 @@
+import { isAllPagesSelected } from "../editor/CanvasRichEditor";
+import { invoke } from "@tauri-apps/api/core";
 import { tableHtml, editTable } from "../editor/publishing";
 import { useEffect, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
@@ -143,24 +145,224 @@ import { defaultNumerals, editorForFrame, formatList, NumeralStyle, PARAGRAPH_ST
       }}>
       <option value="decimal">123</option><option value="arabic-indic">١٢٣</option><option value="persian">۱۲۳</option>
       </select>
+      <div
+      className="inline-flex items-center overflow-hidden rounded-md border border-line bg-paper/60"
+      onMouseDown={(e) => e.preventDefault()}
+    >
       <button
-      disabled={!!disabled}
-      aria-pressed={!!sel?.frame.kashida}
-      title="Kashida justification — auto-sets Justify align; needs a Kashida-capable font (Amiri, Noto Naskh)"
-      onClick={() => {
-        if (!sel) return;
-        const next = !sel.frame.kashida;
-        updateFrame(
-          sel.page.id,
-          sel.frame.id,
-          next
-          ? { kashida: true, align: "justify" }
-          : { kashida: false }
-        );
-      }}
+        type="button"
+        disabled={!!disabled}
+        title="Reduce Kashida by 1 step (Shift+Click to clear all)"
+        className="px-1.5 text-sm leading-none hover:bg-surface disabled:opacity-40"
+        onClick={async (e) => {
+          if (!sel) return;
+          const ws = window.getSelection();
+          if (!ws || ws.rangeCount === 0 || ws.isCollapsed) return;
+          const range = ws.getRangeAt(0);
+          const editEl =
+            (range.commonAncestorContainer instanceof Element
+              ? range.commonAncestorContainer
+              : range.commonAncestorContainer.parentElement
+            )?.closest(".text-frame-edit") as HTMLElement | null;
+          if (!editEl) return;
+          const mode = e.shiftKey ? "clear" : "sub";
+          const walkerRoot = isAllPagesSelected() ? editEl : range.commonAncestorContainer;
+          const walker = document.createTreeWalker(walkerRoot, NodeFilter.SHOW_TEXT);
+          const targets: { node: Text; start: number; end: number }[] = [];
+          let cur: Node | null =
+            walkerRoot.nodeType === Node.TEXT_NODE
+              ? walkerRoot
+              : walker.nextNode();
+          while (cur) {
+            if (cur.nodeType === Node.TEXT_NODE && (isAllPagesSelected() || range.intersectsNode(cur))) {
+              const t = cur as Text;
+              const start = !isAllPagesSelected() && t === range.startContainer ? range.startOffset : 0;
+              const end = !isAllPagesSelected() && t === range.endContainer ? range.endOffset : t.length;
+              if (end > start) targets.push({ node: t, start, end });
+            }
+            if (cur === range.commonAncestorContainer) break;
+            cur = walker.nextNode();
+          }
+          if (targets.length === 0) return;
+          try {
+            let changed = false;
+            for (const item of targets) {
+              const before = item.node.data.slice(0, item.start);
+              const mid = item.node.data.slice(item.start, item.end);
+              const after = item.node.data.slice(item.end);
+              const nextMid = await invoke<string>("apply_kashida_text", { text: mid, mode });
+              if (nextMid !== mid) {
+                item.node.data = before + nextMid + after;
+                item.end = item.start + nextMid.length;
+                changed = true;
+              }
+            }
+            if (changed) {
+              const nextRange = document.createRange();
+              nextRange.setStart(targets[0].node, targets[0].start);
+              const last = targets[targets.length - 1];
+              nextRange.setEnd(last.node, last.end);
+              ws.removeAllRanges();
+              ws.addRange(nextRange);
+              editEl.dispatchEvent(new Event("input", { bubbles: true }));
+              editEl.focus();
+            }
+          } catch (err) {
+            console.error("[kashida] sub/clear failed:", err);
+          }
+        }}
       >
-      _ Kashida
+        −
       </button>
+      <button
+        type="button"
+        disabled={!!disabled}
+        aria-pressed={!!sel?.frame.kashida}
+        title="Select Urdu text & click to extend Kashida (Shift+Click to clear all)."
+        className="border-x border-line px-2"
+        onClick={async (e) => {
+          if (!sel) return;
+          const ws = window.getSelection();
+          if (ws && ws.rangeCount > 0 && !ws.isCollapsed) {
+            const range = ws.getRangeAt(0);
+            const editEl =
+              (range.commonAncestorContainer instanceof Element
+                ? range.commonAncestorContainer
+                : range.commonAncestorContainer.parentElement
+              )?.closest(".text-frame-edit") as HTMLElement | null;
+            if (!editEl) return;
+            const mode = e.shiftKey ? "clear" : "add";
+            const walkerRoot = isAllPagesSelected() ? editEl : range.commonAncestorContainer;
+          const walker = document.createTreeWalker(walkerRoot, NodeFilter.SHOW_TEXT);
+            const targets: { node: Text; start: number; end: number }[] = [];
+            let cur: Node | null =
+              range.commonAncestorContainer.nodeType === Node.TEXT_NODE
+                ? range.commonAncestorContainer
+                : walker.nextNode();
+            while (cur) {
+              if (cur.nodeType === Node.TEXT_NODE && (isAllPagesSelected() || range.intersectsNode(cur))) {
+                const t = cur as Text;
+                const start = !isAllPagesSelected() && t === range.startContainer ? range.startOffset : 0;
+                const end = !isAllPagesSelected() && t === range.endContainer ? range.endOffset : t.length;
+                if (end > start) targets.push({ node: t, start, end });
+              }
+              if (cur === range.commonAncestorContainer) break;
+              cur = walker.nextNode();
+            }
+            if (targets.length === 0) return;
+            try {
+              let changed = false;
+              for (const item of targets) {
+                const parentEl = item.node.parentElement;
+                const inlineFont = (parentEl?.style.fontFamily || "").toLowerCase();
+                const frameFont = (sel.frame.fontKey || "").toLowerCase();
+                if (
+                  mode === "add" &&
+                  (inlineFont.includes("gulzar") || (!inlineFont && frameFont.includes("gulzar")))
+                ) {
+                  continue;
+                }
+                const before = item.node.data.slice(0, item.start);
+                const mid = item.node.data.slice(item.start, item.end);
+                const after = item.node.data.slice(item.end);
+                const nextMid = await invoke<string>("apply_kashida_text", { text: mid, mode });
+                if (nextMid !== mid) {
+                  item.node.data = before + nextMid + after;
+                  item.end = item.start + nextMid.length;
+                  changed = true;
+                }
+              }
+              if (changed) {
+                const nextRange = document.createRange();
+                nextRange.setStart(targets[0].node, targets[0].start);
+                const last = targets[targets.length - 1];
+                nextRange.setEnd(last.node, last.end);
+                ws.removeAllRanges();
+                ws.addRange(nextRange);
+                editEl.dispatchEvent(new Event("input", { bubbles: true }));
+                editEl.focus();
+              }
+            } catch (err) {
+              console.error("[kashida] add/clear failed:", err);
+            }
+            return;
+          }
+          updateFrame(sel.page.id, sel.frame.id, { kashida: !sel.frame.kashida });
+        }}
+      >
+        Kashida
+      </button>
+      <button
+        type="button"
+        disabled={!!disabled}
+        title="Extend Kashida by 1 step"
+        className="px-1.5 text-sm leading-none hover:bg-surface disabled:opacity-40"
+        onClick={async () => {
+          if (!sel) return;
+          const ws = window.getSelection();
+          if (!ws || ws.rangeCount === 0 || ws.isCollapsed) return;
+          const range = ws.getRangeAt(0);
+          const editEl =
+            (range.commonAncestorContainer instanceof Element
+              ? range.commonAncestorContainer
+              : range.commonAncestorContainer.parentElement
+            )?.closest(".text-frame-edit") as HTMLElement | null;
+          if (!editEl) return;
+          const walkerRoot = isAllPagesSelected() ? editEl : range.commonAncestorContainer;
+          const walker = document.createTreeWalker(walkerRoot, NodeFilter.SHOW_TEXT);
+          const targets: { node: Text; start: number; end: number }[] = [];
+          let cur: Node | null =
+            walkerRoot.nodeType === Node.TEXT_NODE
+              ? walkerRoot
+              : walker.nextNode();
+          while (cur) {
+            if (cur.nodeType === Node.TEXT_NODE && (isAllPagesSelected() || range.intersectsNode(cur))) {
+              const t = cur as Text;
+              const start = !isAllPagesSelected() && t === range.startContainer ? range.startOffset : 0;
+              const end = !isAllPagesSelected() && t === range.endContainer ? range.endOffset : t.length;
+              if (end > start) targets.push({ node: t, start, end });
+            }
+            if (cur === range.commonAncestorContainer) break;
+            cur = walker.nextNode();
+          }
+          if (targets.length === 0) return;
+          try {
+            let changed = false;
+            for (const item of targets) {
+              const parentEl = item.node.parentElement;
+              const inlineFont = (parentEl?.style.fontFamily || "").toLowerCase();
+              const frameFont = (sel.frame.fontKey || "").toLowerCase();
+              if (inlineFont.includes("gulzar") || (!inlineFont && frameFont.includes("gulzar"))) {
+                continue;
+              }
+              const before = item.node.data.slice(0, item.start);
+              const mid = item.node.data.slice(item.start, item.end);
+              const after = item.node.data.slice(item.end);
+              const nextMid = await invoke<string>("apply_kashida_text", { text: mid, mode: "add" });
+              if (nextMid !== mid) {
+                item.node.data = before + nextMid + after;
+                item.end = item.start + nextMid.length;
+                changed = true;
+              }
+            }
+            if (changed) {
+              const nextRange = document.createRange();
+              nextRange.setStart(targets[0].node, targets[0].start);
+              const last = targets[targets.length - 1];
+              nextRange.setEnd(last.node, last.end);
+              ws.removeAllRanges();
+              ws.addRange(nextRange);
+              editEl.dispatchEvent(new Event("input", { bubbles: true }));
+              editEl.focus();
+            }
+          } catch (err) {
+            console.error("[kashida] + failed:", err);
+          }
+        }}
+      >
+        +
+      </button>
+    </div>
       <span className="paragraph-divider" />
       <button disabled={!!disabled} onClick={() => indent(-24)} title="Reduce indentation from the paragraph’s starting edge">Decrease indent</button>
       <button disabled={!!disabled} onClick={() => indent(24)} title="Indent from the right for RTL text, or the left for LTR text">Increase indent</button>
@@ -221,10 +423,62 @@ import { defaultNumerals, editorForFrame, formatList, NumeralStyle, PARAGRAPH_ST
           if (e.target.value) run(() => { document.execCommand("insertText", false, e.target.value); });
         }}>
         <option value="">Symbols…</option>
-        <option value="،">، Comma</option><option value="؛">؛ Semicolon</option><option value="؟">؟ Question mark</option>
-        <option value="۔">۔ Urdu full stop</option><option value={"\u200c"}>Persian half-space (ZWNJ)</option>
-        <option value="َ">◌َ Fatha / zabar</option><option value="ِ">◌ِ Kasra / zer</option><option value="ُ">◌ُ Damma / pesh</option>
-        <option value="ّ">◌ّ Shadda</option><option value="ْ">◌ْ Sukun</option>
+        <optgroup label="Urdu Punctuation">
+          <option value="،">، Comma (واوین)</option>
+          <option value="؛">؛ Semicolon (وقفہ)</option>
+          <option value="؟">؟ Question mark (سوالیہ)</option>
+          <option value="۔">۔ Full stop (ختمہ)</option>
+          <option value="٪">٪ Percent (فیصد)</option>
+          <option value="؋">؋ Afghani</option>
+          <option value="۔ ۔ ۔">۔ ۔ ۔ Ellipsis</option>
+          <option value="۔">۔ Dash / Pause</option>
+        </optgroup>
+        <optgroup label="Islamic &amp; Honorifics">
+          <option value="﷽">﷽ Bismillah</option>
+          <option value="ﷺ">ﷺ Sallallahu Alayhi Wasallam</option>
+          <option value="ﷻ">ﷻ Jalla Jalaluhu</option>
+          <option value="ؑ">ؑ Alayhis Salam</option>
+          <option value="ؓ">ؓ Radiyallahu Anhu</option>
+          <option value="ؒ">ؒ Rahmatullah Alayh</option>
+          <option value="ؔ">ؔ Takhallus sign (شاعر)</option>
+          <option value="؎">؎ Verse sign (مصرع)</option>
+          <option value="؏">؏ Misra sign</option>
+          <option value="۞">۞ Rub el Hizb</option>
+          <option value="۩">۩ Sajdah mark</option>
+          <option value="؁">؁ Sanah (سن)</option>
+          <option value="؀">؀ Number sign</option>
+        </optgroup>
+        <optgroup label="Diacritics (Aerab)">
+          <option value="َ">◌َ Zabar / Fatha</option>
+          <option value="ِ">◌ِ Zer / Kasra</option>
+          <option value="ُ">◌ُ Pesh / Damma</option>
+          <option value="ً">◌ً Do Zabar / Fathatan</option>
+          <option value="ٍ">◌ٍ Do Zer / Kasratan</option>
+          <option value="ٌ">◌ٌ Do Pesh / Dammatan</option>
+          <option value="ّ">◌ّ Tashdeed / Shadda</option>
+          <option value="ْ">◌ْ Jazm / Sukun</option>
+          <option value="ٰ">◌ٰ Khari Zabar</option>
+          <option value="ٖ">◌ٖ Khari Zer</option>
+          <option value="ٗ">◌ٗ Ulta Pesh</option>
+          <option value="ٔ">◌ٔ Hamza above</option>
+          <option value="ٓ">◌ٓ Maddah above</option>
+        </optgroup>
+        <optgroup label="Brackets &amp; Quotes">
+          <option value="«">« Guillemet open</option>
+          <option value="»">» Guillemet close</option>
+          <option value="﴿">﴿ Ornate paren open</option>
+          <option value="﴾">﴾ Ornate paren close</option>
+          <option value="“">“ Double quote open</option>
+          <option value="”">” Double quote close</option>
+          <option value="‘">‘ Single quote open</option>
+          <option value="’">’ Single quote close</option>
+        </optgroup>
+        <optgroup label="Spacing &amp; Kashida">
+          <option value="ـ">ـ Tatweel / Kashida</option>
+          <option value={"‌"}>ZWNJ (Half-space)</option>
+          <option value={"‍"}>ZWJ (Joiner)</option>
+          <option value={" "}>Non-breaking space</option>
+        </optgroup>
         </select>
         </div>
     );

@@ -34,38 +34,42 @@ fn layout_text(
     shaping::layout_text(&text, &font_bytes, font_size, frame_width, &align)
 }
 
-/// Using your own AI provider needs a Harfsaz account (any plan) on this device.
-fn require_account(app: &tauri::AppHandle) -> Result<(), String> {
-    if account::signed_in(app) { Ok(()) } else { Err("Sign in to Harfsaz to use your own AI provider.".into()) }
+#[tauri::command]
+fn measure_text_height(
+    text: String,
+    font_key: Option<String>,
+    font_size: f32,
+    frame_width: f32,
+    align: Option<String>,
+) -> Result<f32, String> {
+    let bytes = shaper::load_font_by_key(font_key.as_deref().unwrap_or("noto-nastaliq"))?;
+    let align = align.unwrap_or_else(|| "right".to_string());
+    let layout = shaping::layout_text(&text, &bytes, font_size, frame_width, &align)?;
+    Ok(layout.used_height)
 }
 
 /// Run an AI task (write / proofread / translate / layout) via Claude.
 #[tauri::command]
-async fn ai_task(app: tauri::AppHandle, req: AiRequest) -> Result<AiResponse, String> {
-    require_account(&app)?;
+async fn ai_task(req: AiRequest) -> Result<AiResponse, String> {
     ai::run_task(req).await
 }
 
 /// Multi-turn chat with conversation context (the AI panel's chat thread).
 #[tauri::command]
 async fn ai_chat(
-    app: tauri::AppHandle,
     messages: Vec<ai::ChatMessage>,
     system: String,
 ) -> Result<ai::AiResponse, String> {
-    require_account(&app)?;
     ai::chat(messages, system).await
 }
 
 /// Add diacritics/harakat (تشكيل) to RTL text for the given base language.
 #[tauri::command]
 async fn ai_add_diacritics(
-    app: tauri::AppHandle,
     text: String,
     lang: String,
     model: Option<String>,
 ) -> Result<ai::AiResponse, String> {
-    require_account(&app)?;
     ai::add_diacritics(text, lang, model).await
 }
 
@@ -73,14 +77,12 @@ async fn ai_add_diacritics(
 /// for the selection AI menu.
 #[tauri::command]
 async fn ai_transform(
-    app: tauri::AppHandle,
     text: String,
     action: String,
     instruction: Option<String>,
     lang: Option<String>,
     model: Option<String>,
 ) -> Result<ai::AiResponse, String> {
-    require_account(&app)?;
     ai::transform(text, action, instruction, lang, model).await
 }
 
@@ -88,11 +90,9 @@ async fn ai_transform(
 /// non-destructive highlighting (accept/reject per suggestion).
 #[tauri::command]
 async fn ai_proofread_inline(
-    app: tauri::AppHandle,
     text: String,
     model: Option<String>,
 ) -> Result<ai::ProofreadResult, String> {
-    require_account(&app)?;
     ai::proofread_inline(text, model).await
 }
 
@@ -102,7 +102,6 @@ async fn ai_proofread_inline(
 /// MIME type. `mode` is "plain" or "layout"; `diacritics` adds aerab.
 #[tauri::command]
 async fn ai_ocr(
-    app: tauri::AppHandle,
     data: String,
     media_type: String,
     lang: String,
@@ -111,7 +110,6 @@ async fn ai_ocr(
     instruction: Option<String>,
     model: Option<String>,
 ) -> Result<ai::OcrResult, String> {
-    require_account(&app)?;
     ai::ocr(data, media_type, lang, mode, diacritics, instruction, model).await
 }
 
@@ -182,16 +180,16 @@ fn set_ai_settings(
         let loopback = url.host_str().is_some_and(|host| {
             let host = host.trim_start_matches('[').trim_end_matches(']');
             host.eq_ignore_ascii_case("localhost") ||
-                host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+            host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
         });
         let secure = url.scheme() == "https" || (url.scheme() == "http" && loopback);
         if !secure || url.host().is_none() || !url.username().is_empty() ||
             url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
-            return Err("Use an HTTPS chat completions URL (or http://localhost) without credentials, query or fragment.".into());
-        }
-        if model.trim().is_empty() {
-            return Err("Enter the model ID for your custom endpoint.".into());
-        }
+                return Err("Use an HTTPS chat completions URL (or http://localhost) without credentials, query or fragment.".into());
+            }
+            if model.trim().is_empty() {
+                return Err("Enter the model ID for your custom endpoint.".into());
+            }
     }
     let current = settings::load();
     let endpoint = if provider == "custom" { endpoint } else { "" };
@@ -207,7 +205,7 @@ fn set_ai_settings(
     }
     settings::save(&settings::AiSettings {
         provider, api_key: key, model: model.trim().to_string(),
-        endpoint: endpoint.to_string(), system_prompt: system_prompt.trim().to_string(),
+                   endpoint: endpoint.to_string(), system_prompt: system_prompt.trim().to_string(),
     })
 }
 
@@ -223,41 +221,54 @@ fn clear_ai_key() -> Result<(), String> {
 /// Own-key AI is used only when a provider is saved AND the user is signed in;
 /// otherwise the app falls back to hosted AI (which asks them to sign in).
 #[tauri::command]
-fn local_ai_enabled(app: tauri::AppHandle) -> bool {
-    let current = settings::load();
-    !current.provider.is_empty() && ai::is_configured() && account::signed_in(&app)
+fn local_ai_enabled() -> bool {
+    // Standalone Linux fork: any configured local provider key is enough.
+    ai::is_configured()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[tauri::command]
+fn apply_kashida_text(text: String, mode: String) -> String {
+    shaper::apply_kashida_to_text(&text, &mode)
+}
+
+#[tauri::command]
+fn list_system_fonts() -> Vec<shaper::SystemFontInfo> {
+    shaper::list_system_fonts()
+}
+
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
-        .invoke_handler(tauri::generate_handler![
-            account::desktop_account,
-            account::desktop_ai,
-            shape_text,
-            layout_text,
-            ai_task,
-            ai_chat,
-            ai_proofread_inline,
-            ai_add_diacritics,
-            ai_transform,
-            ai_ocr,
-            import_inpage,
-            list_printers,
-            print_file,
-            ai_key_present,
-            ai_provider,
-            get_ai_settings,
-            set_ai_settings,
-            local_ai_enabled,
-            clear_ai_key,
-            get_shaped_glyph_paths,
-            justify_line_with_kashida,
-        ])
-        .run(tauri::generate_context!())
-        .expect("error while running Harfsaz");
+    .plugin(tauri_plugin_dialog::init())
+    .plugin(tauri_plugin_fs::init())
+    .invoke_handler(tauri::generate_handler![
+        account::desktop_account,
+        account::desktop_ai,
+        shape_text,
+        layout_text,
+        measure_text_height,
+        ai_task,
+        ai_chat,
+        ai_proofread_inline,
+        ai_add_diacritics,
+        ai_transform,
+        ai_ocr,
+        import_inpage,
+        list_printers,
+        print_file,
+        ai_key_present,
+        ai_provider,
+        get_ai_settings,
+        set_ai_settings,
+        local_ai_enabled,
+        clear_ai_key,
+        get_shaped_glyph_paths,
+        justify_line_with_kashida,
+            apply_kashida_text,
+            list_system_fonts,
+    ])
+    .run(tauri::generate_context!())
+    .expect("error while running Harfsaz");
 }
 #[tauri::command]
 fn get_shaped_glyph_paths(

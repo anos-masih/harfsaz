@@ -67,7 +67,7 @@ function Editor() {
     </div>
 
     {/* Collapsible AI panel */}
-    <div hidden={!aiOpen} className="assistant-host" style={{ display: aiOpen ? undefined : "none" }}>
+    <div hidden={!aiOpen} className="assistant-host h-full min-h-0" style={{ display: aiOpen ? undefined : "none" }}>
     <div className="relative flex h-full w-full flex-col bg-surface">
     <button
     onClick={toggleAi}

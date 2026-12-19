@@ -41,7 +41,7 @@ export function shapeText(
   return invoke<ShapedRun>("shape_text", {
     text,
     fontBytes: Array.from(fontBytes),
-    fontSize,
+                           fontSize,
   });
 }
 
@@ -78,9 +78,26 @@ export function layoutText(
   return invoke<RenderLayout>("layout_text", {
     text,
     fontBytes: Array.from(fontBytes),
-    fontSize,
-    frameWidth,
-    align,
+                              fontSize,
+                              frameWidth,
+                              align,
+  });
+}
+
+export function measureTextHeight(params: {
+  text: string;
+  fontKey?: string;
+  fontSize: number;
+  frameWidth: number;
+  align?: "right" | "center" | "left" | "justify";
+}): Promise<number> {
+  ensureTauri("Text measurement");
+  return invoke<number>("measure_text_height", {
+    text: params.text,
+    fontKey: params.fontKey,
+    fontSize: params.fontSize,
+    frameWidth: params.frameWidth,
+    align: params.align ?? "right",
   });
 }
 
@@ -98,10 +115,10 @@ async function runAi<T>(command: string, params: Record<string, unknown>, body: 
 }
 
 export type AiTask =
-  | { kind: "write"; mode: "compose" | "continue" | "rephrase" | "tone"; tone?: string }
-  | { kind: "proofread" }
-  | { kind: "translate"; target: "urdu" | "english" | "roman_to_urdu" }
-  | { kind: "layout"; mode: "headline" | "caption" | "layout_suggest" };
+| { kind: "write"; mode: "compose" | "continue" | "rephrase" | "tone"; tone?: string }
+| { kind: "proofread" }
+| { kind: "translate"; target: "urdu" | "english" | "roman_to_urdu" }
+| { kind: "layout"; mode: "headline" | "caption" | "layout_suggest" };
 
 export interface AiResponse {
   output: string;
@@ -150,8 +167,8 @@ export function aiAddDiacritics(text: string, lang: string, model?: string): Pro
 }
 
 export type TransformAction =
-  | "rephrase" | "grammar" | "expand" | "shorten" | "formal" | "casual"
-  | "simplify" | "caption" | "define" | "translate_en" | "translate_ur" | "custom";
+| "rephrase" | "grammar" | "expand" | "shorten" | "formal" | "casual"
+| "simplify" | "caption" | "define" | "translate_en" | "translate_ur" | "custom";
 
 /** Transform selected text per an action (or a custom instruction). */
 export function aiTransform(params: {

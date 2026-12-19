@@ -42,6 +42,46 @@ export function TextFrameView({ pageId, frame }: { pageId: string; frame: TextFr
     updateFrame(pageId, frame.id, { html, text }, checkpoint);
   }
 
+  function handleOverflow(keepText: string, overflowText: string) {
+    if (!frame.isPageFrame || !keepText || !overflowText) return;
+    const doc = useDoc.getState();
+    const pageIdx = doc.pages.findIndex((p) => p.id === pageId);
+    if (pageIdx === -1) return;
+    const liveFrame = doc.pages[pageIdx].frames.find((f) => f.id === frame.id);
+    if (!liveFrame) return;
+
+    // 1. Keep fitting prefix on this page (updates text + html + bumps revision)
+    doc.setFrameContent(pageId, frame.id, keepText, "replace");
+
+    // 2. Push overflow to next page's main editable isPageFrame (create if needed)
+    let nextPage = useDoc.getState().pages[pageIdx + 1];
+    if (!nextPage) {
+      useDoc.getState().addPage();
+      const all = useDoc.getState().pages;
+      nextPage = all[all.length - 1];
+    }
+    const nextFrame =
+      nextPage.frames.find((f) => f.isPageFrame) ?? nextPage.frames[0];
+    if (nextFrame) {
+      const merged = nextFrame.text
+        ? `${overflowText}\n${nextFrame.text}`
+        : overflowText;
+      useDoc.getState().updateFrame(nextPage.id, nextFrame.id, {
+        fontKey: liveFrame.fontKey,
+        fontSize: liveFrame.fontSize,
+        lineHeight: liveFrame.lineHeight,
+        lang: liveFrame.lang,
+        dir: liveFrame.dir,
+        align: liveFrame.align,
+      });
+      useDoc.getState().setFrameContent(nextPage.id, nextFrame.id, merged, "replace");
+    }
+
+    // Keep user on the page they were editing
+    useDoc.getState().setActivePage(pageId);
+    useDoc.getState().selectFrame(frame.id);
+  }
+
   const textStyle: React.CSSProperties = {
     textAlign: frame.align,
     fontSize: frame.fontSize,
@@ -61,116 +101,117 @@ export function TextFrameView({ pageId, frame }: { pageId: string; frame: TextFr
   if (frame.kind === "image" || frame.kind === "shape") {
     return (
       <div
-      className={`text-frame${selected ? " selected" : ""}`}
-      style={{
-        left: frame.x,
-        top: frame.y,
-        width: frame.width,
-        height: frame.height,
-        boxSizing: "border-box",
-        overflow: "hidden",
-        border:
-        frame.kind === "shape"
-        ? "none"
-        : frame.borderWidth
-        ? `${frame.borderWidth}px solid ${frame.borderColor || "#1a1714"}`
-        : undefined,
-        cursor: "move",
-      }}
-      onMouseDown={() => selectFrame(frame.id)}
-      {...moveProps}
+        className={`text-frame${selected ? " selected" : ""}`}
+        style={{
+          left: frame.x,
+          top: frame.y,
+          width: frame.width,
+          height: frame.height,
+          boxSizing: "border-box",
+          overflow: "hidden",
+          border:
+            frame.kind === "shape"
+              ? "none"
+              : frame.borderWidth
+                ? `${frame.borderWidth}px solid ${frame.borderColor || "#1a1714"}`
+                : undefined,
+          cursor: "move",
+        }}
+        onMouseDown={() => selectFrame(frame.id)}
+        {...moveProps}
       >
-      {frame.kind === "image" ? (
-        frame.src ? (
-          <img
-          src={frame.src}
-          alt=""
-          draggable={false}
-          className="pointer-events-none h-full w-full select-none"
-          style={{ objectFit: frame.fit ?? "cover", borderRadius: 2 }}
-          />
+        {frame.kind === "image" ? (
+          frame.src ? (
+            <img
+              src={frame.src}
+              alt=""
+              draggable={false}
+              className="pointer-events-none h-full w-full select-none"
+              style={{ objectFit: frame.fit ?? "cover", borderRadius: 2 }}
+            />
+          ) : (
+            <div className="flex h-full w-full items-center justify-center bg-paper-edge text-xs text-ink-soft">
+              No image
+            </div>
+          )
         ) : (
-          <div className="flex h-full w-full items-center justify-center bg-paper-edge text-xs text-ink-soft">
-          No image
-          </div>
-        )
-      ) : (
-        <Shape
-        kind={frame.shape ?? "rect"}
-        width={frame.width}
-        height={frame.height}
-        fill={frame.fill}
-        borderWidth={frame.borderWidth}
-        borderColor={frame.borderColor}
-        />
-      )}
-      {selected && (
-        <>
-        <DeleteButton onClick={() => removeFrame(pageId, frame.id)} />
-        <ResizeHandles startResize={startResize} />
-        </>
-      )}
+          <Shape
+            kind={frame.shape ?? "rect"}
+            width={frame.width}
+            height={frame.height}
+            fill={frame.fill}
+            borderWidth={frame.borderWidth}
+            borderColor={frame.borderColor}
+          />
+        )}
+        {selected && (
+          <>
+            <DeleteButton onClick={() => removeFrame(pageId, frame.id)} />
+            <ResizeHandles startResize={startResize} />
+          </>
+        )}
       </div>
     );
   }
 
   return (
     <div
-    className={
-      isPage ? "text-frame text-frame--page" : `text-frame${selected ? " selected" : ""}`
-    }
-    style={{
-      left: frame.x,
-      top: frame.y,
-      width: frame.width,
-      height: frame.height,
-      background: frame.fill,
-      boxSizing: "border-box",
-      overflow: "hidden",
-      border:
-      !isPage && frame.borderWidth
-      ? `${frame.borderWidth}px solid ${frame.borderColor}`
-      : undefined,
-    }}
-    onMouseDown={() => selectFrame(frame.id)}
+      className={
+        isPage ? "text-frame text-frame--page" : `text-frame${selected ? " selected" : ""}`
+      }
+      style={{
+        left: frame.x,
+        top: frame.y,
+        width: frame.width,
+        height: frame.height,
+        background: frame.fill,
+        boxSizing: "border-box",
+        overflow: "hidden",
+        border:
+          !isPage && frame.borderWidth
+            ? `${frame.borderWidth}px solid ${frame.borderColor}`
+            : undefined,
+      }}
+      onMouseDown={() => selectFrame(frame.id)}
     >
-    {mode === "edit" && hasSuggestions ? (
-      <SuggestionLayer
-      frameId={frame.id}
-      text={frame.text}
-      fontSize={frame.fontSize}
-      fontFamily={fontFamily}
-      onApply={applyCorrection}
-      />
-    ) : (
-      <CanvasRichEditor
-      frameId={frame.id}
-      readOnly={mode === "preview"}
-      html={frame.html}
-      fallbackText={frame.text}
-      phonetic={phonetic}
-      lang={frame.lang}
-      dir={frame.dir}
-      fontKey={frame.fontKey}
-      kashida={frame.kashida}
-      phoneticMap={getLanguage(frame.lang).phoneticMap}
-      style={textStyle}
-      onChange={handleRichChange}
-      revision={revision}
-      />
-    )}
+      {mode === "edit" && hasSuggestions ? (
+        <SuggestionLayer
+          frameId={frame.id}
+          text={frame.text}
+          fontSize={frame.fontSize}
+          fontFamily={fontFamily}
+          onApply={applyCorrection}
+        />
+      ) : (
+        <CanvasRichEditor
+          frameId={frame.id}
+          readOnly={mode === "preview"}
+          html={frame.html}
+          fallbackText={frame.text}
+          phonetic={phonetic}
+          lang={frame.lang}
+          dir={frame.dir}
+          fontKey={frame.fontKey}
+          kashida={frame.kashida}
+          phoneticMap={getLanguage(frame.lang).phoneticMap}
+          style={textStyle}
+          onChange={handleRichChange}
+          onOverflow={frame.isPageFrame ? handleOverflow : undefined}
+          revision={revision}
+        />
+      )}
 
-    {selected && !isPage && (
-      <>
-      <span
-      {...moveProps}
-      title="Drag to move"
-      className="harfsaz-chrome absolute -top-3 left-1/2 z-10 h-3 w-8 -translate-x-1/2 cursor-move rounded-t-md bg-accent"
-      />
-      <DeleteButton onClick={() => removeFrame(pageId, frame.id)} />
-      <ResizeHandles startResize={startResize} />
-      </>
-    )}
+      {selected && !isPage && (
+        <>
+          <span
+            {...moveProps}
+            title="Drag to move"
+            className="harfsaz-chrome absolute -top-3 left-1/2 z-10 h-3 w-8 -translate-x-1/2 cursor-move rounded-t-md bg-accent"
+          />
+          <DeleteButton onClick={() => removeFrame(pageId, frame.id)} />
+          <ResizeHandles startResize={startResize} />
+        </>
+      )}
     </div>
   );
 }
@@ -178,15 +219,15 @@ export function TextFrameView({ pageId, frame }: { pageId: string; frame: TextFr
 function DeleteButton({ onClick }: { onClick: () => void }) {
   return (
     <button
-    title="Delete (or press Delete)"
-    onMouseDown={(e) => e.stopPropagation()}
-    onClick={(e) => {
-      e.stopPropagation();
-      onClick();
-    }}
-    className="harfsaz-chrome absolute -right-3 -top-3 z-20 flex h-6 w-6 items-center justify-center rounded-full border border-line bg-surface text-danger shadow-sm hover:bg-danger hover:text-white"
+      title="Delete (or press Delete)"
+      onMouseDown={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick();
+      }}
+      className="harfsaz-chrome absolute -right-3 -top-3 z-20 flex h-6 w-6 items-center justify-center rounded-full border border-line bg-surface text-danger shadow-sm hover:bg-danger hover:text-white"
     >
-    ✕
+      ✕
     </button>
   );
 }

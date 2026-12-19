@@ -1,6 +1,7 @@
+import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
 import { captureColorSelection, applySelectionColor, ColorSelection } from "../editor/selectionColor";
-import { documentTypography, FrameTypography, useDoc, useSelectedFrame, TextFrame } from "../lib/store";
+import { documentTypography, FrameTypography, useDoc, useSelectedFrame, TextFrame, textToHtml } from "../lib/store";
 import { IconTip } from "./ui/tooltip";
 import { Select, SelectOption } from "./ui/select";
 import { ColorButton } from "./ui/colorpicker";
@@ -15,11 +16,12 @@ import {
   LetterSpacing,
   TypeGlyph,
 } from "./ui/icons";
-import { FONTS, FONT_STYLE_ORDER, getFont } from "../lib/font";
+import { FONTS, FONT_STYLE_ORDER, getFont, registerSystemFonts } from "../lib/font";
 import { LANGUAGES, languagePatch } from "../lib/languages";
 import { editorForFrame, rangeInEditor, selectedParagraphs } from "../editor/paragraphs";
 import { applyTypography, TypographyProperty, TypographyTarget } from "../editor/typography";
 import { applyFormat, applyAlign, queryFormat } from "../editor/format";
+import { isAllPagesSelected } from "../editor/CanvasRichEditor";
 
 const FONT_OPTIONS: SelectOption[] = FONT_STYLE_ORDER.flatMap((style) =>
 FONTS.filter((f) => f.style === style).map((f) => ({
@@ -43,7 +45,95 @@ const ALIGNS: { v: TextFrame["align"]; icon: React.ReactNode; tip: string }[] = 
 ];
 
 /** Main format toolbar — InPage's format ribbon, modernized into clean groups. */
+function applyPatchToAllPages(
+  p: Partial<TextFrame>,
+  clearInlineProp?: "font-size" | "font-family" | "line-height" | "letter-spacing" | "color"
+) {
+  const needsReflow =
+    p.fontSize !== undefined ||
+    p.fontKey !== undefined ||
+    p.lineHeight !== undefined ||
+    p.letterSpacing !== undefined ||
+    p.lang !== undefined;
+
+  useDoc.setState((s) => {
+    if (needsReflow) {
+      // Collapse all page frames onto Page 1 with the new typography so
+      // CanvasRichEditor's instant onOverflow re-packs into tightly-filled pages
+      // (fixes BOTH contraction when shrinking and expansion when growing).
+      const firstPage = s.pages[0];
+      const firstFrame = firstPage?.frames.find((f) => f.isPageFrame) ?? firstPage?.frames[0];
+      if (!firstPage || !firstFrame) return s;
+
+      const mergedText = s.pages
+        .map((pg) => {
+          const mf = pg.frames.find((fr) => fr.isPageFrame) ?? pg.frames[0];
+          return mf && (!mf.kind || mf.kind === "text") ? (mf.text ?? "") : "";
+        })
+        .filter((t) => t.trim().length > 0)
+        .join("\n");
+
+      return {
+        past: [...s.past, s.pages].slice(-100),
+        future: [],
+        dirty: true,
+        revision: s.revision + 1,
+        pages: [
+          {
+            ...firstPage,
+            frames: [
+              {
+                ...firstFrame,
+                ...p,
+                text: mergedText,
+                html: textToHtml(mergedText),
+              },
+            ],
+          },
+        ],
+        activePageId: firstPage.id,
+        selectedFrameId: firstFrame.id,
+      };
+    }
+
+    return {
+      past: [...s.past, s.pages].slice(-100),
+      future: [],
+      dirty: true,
+      revision: s.revision + 1,
+      pages: s.pages.map((page) => ({
+        ...page,
+        frames: page.frames.map((frame) => {
+          if (frame.kind && frame.kind !== "text") return frame;
+          let nextHtml = frame.html;
+          if (clearInlineProp && nextHtml) {
+            const re = new RegExp(`\\s*${clearInlineProp}\\s*:[^;"']+;?`, "gi");
+            nextHtml = nextHtml.replace(re, "");
+          }
+          return { ...frame, ...p, html: nextHtml };
+        }),
+      })),
+    };
+  });
+}
+
 export function Toolbar() {
+  const [sysFontOptions, setSysFontOptions] = useState<SelectOption[]>([]);
+  useEffect(() => {
+    invoke<{ name: string; path: string }[]>("list_system_fonts")
+      .then((list) => {
+        registerSystemFonts(list);
+        setSysFontOptions(
+          list.map((f) => ({
+            value: `sys:${f.path}`,
+            label: f.name,
+            group: "Installed Urdu",
+          }))
+        );
+      })
+      .catch(() => {});
+  }, []);
+
   const sel = useSelectedFrame();
   const updateFrame = useDoc((s) => s.updateFrame);
   const f = sel?.frame;
@@ -128,6 +218,10 @@ export function Toolbar() {
   const defaults = scope === "document" ? documentTypography(pages) : f;
 
   function formatTypography(property: TypographyProperty, value: string, typographyPatch: Partial<FrameTypography>) {
+    if (isAllPagesSelected()) {
+      applyPatchToAllPages(typographyPatch, property);
+      return;
+    }
     const target = typography.current;
     if (scope === "context" && target && target.host.dataset.frameId === frameId &&
       applyTypography(target, property, value)) return;
@@ -151,6 +245,10 @@ export function Toolbar() {
     cmd: "bold" | "italic" | "underline",
     frameKey: "bold" | "italic" | "underline"
   ) => {
+    if (isAllPagesSelected()) {
+      applyPatchToAllPages({ [frameKey]: !f?.[frameKey] } as Partial<TextFrame>);
+      return;
+    }
     if (hasSelection() && applyFormat(cmd)) {
       // re-emit handled by editor onInput
     } else {
@@ -175,6 +273,12 @@ export function Toolbar() {
   }, [f?.id, f?.color]);
 
   const colorCmd = (value: string) => {
+    if (isAllPagesSelected()) {
+      applyPatchToAllPages({ color: value }, "color");
+      setSelectedColor(value);
+      colorSelection.current = null;
+      return;
+    }
     if (colorSelection.current) {
       if (applySelectionColor(colorSelection.current, value)) setSelectedColor(value);
     } else patch({ color: value });
@@ -183,6 +287,10 @@ export function Toolbar() {
 
   // Alignment is always per-paragraph in the rich editor
   const alignCmd = (a: TextFrame["align"]) => {
+    if (isAllPagesSelected()) {
+      applyPatchToAllPages({ align: a });
+      return;
+    }
     const inEditor = !!document.activeElement?.closest?.(".text-frame-edit");
     if (inEditor && applyAlign(a)) return;
     patch({ align: a });
@@ -199,7 +307,11 @@ export function Toolbar() {
     ariaLabel="Language"
     value={f?.lang ?? "ur"}
     disabled={dis}
-    onChange={(code) => patch(languagePatch(code as any))}
+    onChange={(code) => {
+      const lp = languagePatch(code as any);
+      if (isAllPagesSelected()) applyPatchToAllPages(lp);
+      else patch(lp);
+    }}
     options={LANG_OPTIONS}
     className="w-[150px]"
     />
@@ -221,7 +333,7 @@ export function Toolbar() {
     value={current?.font || defaults?.fontKey || "noto-nastaliq"}
     disabled={dis}
     onChange={(v) => formatTypography("font-family", `"${getFont(v).cssFamily}", serif`, { fontKey: v })}
-    options={FONT_OPTIONS}
+    options={[...FONT_OPTIONS, ...sysFontOptions]}
     className="w-[170px]"
     />
     </Group>
@@ -262,9 +374,10 @@ export function Toolbar() {
 
     <Divider />
 
-    {/* Style — applies to selection if any, else the whole frame */}
-    <Segment onMouseDown={keepSelection}>
-    <Toggle
+    {/* Style (top) + Alignment (bottom) — compact double-layer block */}
+    <div className="flex shrink-0 flex-col gap-1" onMouseDown={keepSelection}>
+      <div className="flex h-[26px] items-center justify-center gap-0.5 rounded-md border border-line bg-paper/60 px-1">
+        <Toggle
     active={selFormats.hasSelection ? selFormats.bold : !!f?.bold}
     disabled={dis}
     tip="Bold (selection or frame)"
@@ -288,11 +401,9 @@ export function Toolbar() {
     >
     <TypeGlyph letter="U" underline />
     </Toggle>
-    </Segment>
-
-    {/* Alignment — applies to the current paragraph(s) */}
-    <Segment onMouseDown={keepSelection}>
-    {ALIGNS.map((a) => (
+      </div>
+      <div className="flex h-[26px] items-center justify-center gap-0.5 rounded-md border border-line bg-paper/60 px-1">
+        {ALIGNS.map((a) => (
       <IconTip key={a.v} label={a.tip}>
       <button
       disabled={dis}
@@ -304,7 +415,8 @@ export function Toolbar() {
       </button>
       </IconTip>
     ))}
-    </Segment>
+      </div>
+    </div>
 
     <Divider />
 
@@ -312,6 +424,7 @@ export function Toolbar() {
     <Select ariaLabel="Text direction" value={f?.dir ?? "rtl"} disabled={dis}
     onChange={(dir) => {
       const d = dir as "rtl" | "ltr";
+      if (isAllPagesSelected()) { applyPatchToAllPages({ dir: d }); return; }
       if (hasSelection() && applyDirToSelection(d)) return;   // per-paragraph
       patch({ dir: d });                                       // fallback: frame-wide
     }}
@@ -351,21 +464,6 @@ function Group({ label, children }: { label: string; children: React.ReactNode }
     <div className="flex shrink-0 flex-col gap-1">
     <span className="px-0.5 text-[10px] font-medium tracking-wide text-ink-soft">{label}</span>
     <div className="flex h-8 items-center">{children}</div>
-    </div>
-  );
-}
-
-/** A grouped pill of icon buttons (segmented control look). */
-function Segment({
-  children,
-  onMouseDown,
-}: {
-  children: React.ReactNode;
-  onMouseDown?: (e: React.MouseEvent) => void;
-}) {
-  return (
-    <div className="mt-[18px] flex h-8 items-center gap-0.5 rounded-lg border border-line bg-paper/60 px-1" onMouseDown={onMouseDown}>
-    {children}
     </div>
   );
 }

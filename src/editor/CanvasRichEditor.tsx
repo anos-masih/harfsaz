@@ -19,12 +19,6 @@ interface GlyphPath {
     descender: number;
 }
 
-interface JustifiedLineResult {
-    strategy: "kashida" | "word_spacing" | "none";
-    glyphs: GlyphPath[];
-    extra_word_spacing_px: number;
-}
-
 type AlignType = "right" | "center" | "left" | "justify";
 
 interface CharStyle {
@@ -99,6 +93,7 @@ interface VisualLine {
 }
 
 const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
 
 function escapeText(s: string): string {
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -642,7 +637,7 @@ function wrapParagraphRuns(
         };
 
         for (const g of rawGlyphs) {
-            const isSpaceGlyph = g.path_d.length === 0 && runBytes[g.cluster] === 0x20;
+            const isSpaceGlyph = g.path_d.length === 0 && g.x_advance > 0 && /[\s\u00A0]/.test(decoder.decode(runBytes.slice(g.cluster, g.cluster + 2)).charAt(0));
             const utf16InRun = utf8ByteToUtf16(run.text, g.cluster);
             const utf16InPara = run.paraOffset + utf16InRun;
             const globalPos = run.globalStart + utf16InRun;
@@ -738,7 +733,7 @@ function wrapParagraphRuns(
 
         // Word-spacing justify fallback when Kashida isn't applied
         if (para.align === "justify" && !isLastLine && totalWidthPx < effMaxWidth) {
-            const spaceGlyphs = glyphs.filter((g) => g.isSpace);
+            const spaceGlyphs = glyphs.filter((g) => g.isSpace && g.path_d.length === 0 && g.advancePx > 0);
             if (spaceGlyphs.length > 0) {
                 const extraPerSpace = (effMaxWidth - totalWidthPx) / spaceGlyphs.length;
                 for (const sg of spaceGlyphs) sg.advancePx += extraPerSpace;
@@ -781,6 +776,83 @@ function wrapParagraphRuns(
     });
 }
 
+// Document-wide "All pages selected" pub/sub (Ctrl+A)
+let allPagesSelectedGlobal = false;
+export function isAllPagesSelected(): boolean { return allPagesSelectedGlobal; }
+const allPagesListeners = new Set<(v: boolean) => void>();
+function setAllPagesSelected(next: boolean) {
+    if (allPagesSelectedGlobal === next) return;
+    allPagesSelectedGlobal = next;
+    for (const fn of allPagesListeners) fn(next);
+}
+function getFullDocumentText(): string {
+    const pages = useDoc.getState().pages;
+    const chunks: string[] = [];
+    for (const page of pages) {
+        const main = page.frames.find((f) => f.isPageFrame) ?? page.frames[0];
+        if (main && (!main.kind || main.kind === "text")) {
+            chunks.push(main.text ?? "");
+        }
+    }
+    return chunks.join("\n").trim();
+}
+function clearAllDocumentPages() {
+    const doc = useDoc.getState();
+    const firstPage = doc.pages[0];
+    const firstFrame = firstPage?.frames.find((f) => f.isPageFrame) ?? firstPage?.frames[0];
+    if (!firstPage || !firstFrame) return;
+    useDoc.setState((st) => ({
+        past: [...st.past, st.pages].slice(-100),
+        future: [],
+        dirty: true,
+        revision: st.revision + 1,
+        pages: [{ ...firstPage, frames: [{ ...firstFrame, text: "", html: "<div><br></div>" }] }],
+        activePageId: firstPage.id,
+        selectedFrameId: firstFrame.id,
+    }));
+    setAllPagesSelected(false);
+}
+
+// Bounded LRU caches for InPage-smooth typing, formatting, and cursor blink
+const MAX_SHAPE_CACHE = 600;
+const shapeCache = new Map<string, GlyphPath[]>();
+function getCachedShape(text: string, dir: Dir, fontKey: string): Promise<GlyphPath[]> {
+    const key = `${fontKey}\0${dir}\0${text}`;
+    const hit = shapeCache.get(key);
+    if (hit) {
+        shapeCache.delete(key);
+        shapeCache.set(key, hit);
+        return Promise.resolve(hit);
+    }
+    return invoke<GlyphPath[]>("get_shaped_glyph_paths", {
+        text,
+        dir,
+        fontKey,
+    }).then((res) => {
+        if (shapeCache.size >= MAX_SHAPE_CACHE) {
+            const first = shapeCache.keys().next().value;
+            if (first !== undefined) shapeCache.delete(first);
+        }
+        shapeCache.set(key, res);
+        return res;
+    });
+}
+
+const MAX_PATH_CACHE = 4000;
+const path2DCache = new Map<string, Path2D>();
+function getPath2D(d: string): Path2D {
+    let cached = path2DCache.get(d);
+    if (!cached) {
+        if (path2DCache.size >= MAX_PATH_CACHE) {
+            const first = path2DCache.keys().next().value;
+            if (first !== undefined) path2DCache.delete(first);
+        }
+        cached = new Path2D(d);
+        path2DCache.set(d, cached);
+    }
+    return cached;
+}
+
 // ============================================================================
 // CanvasRichEditor
 // ============================================================================
@@ -798,6 +870,7 @@ export function CanvasRichEditor({
     phoneticMap,
     style,
     onChange,
+    onOverflow,
     revision,
 }: {
     frameId: string;
@@ -812,6 +885,7 @@ export function CanvasRichEditor({
     phoneticMap: Record<string, string> | undefined;
     style: React.CSSProperties;
     onChange: (html: string, text: string, checkpoint?: boolean) => void;
+    onOverflow?: (keepText: string, overflowText: string) => void;
     revision: number;
 }) {
     const wrapperRef = useRef<HTMLDivElement>(null);
@@ -832,6 +906,12 @@ export function CanvasRichEditor({
     });
     const [isFocused, setIsFocused] = useState(false);
     const [caretVisible, setCaretVisible] = useState(true);
+    const [allPagesSelected, setAllPagesSelectedState] = useState(allPagesSelectedGlobal);
+    useEffect(() => {
+        const listener = (v: boolean) => setAllPagesSelectedState(v);
+        allPagesListeners.add(listener);
+        return () => { allPagesListeners.delete(listener); };
+    }, []);
 
     const [shapedState, setShapedState] = useState<{
         paragraphs: DomParagraph[];
@@ -839,13 +919,13 @@ export function CanvasRichEditor({
         runGlyphsPerPara: GlyphPath[][][];
     }>({ paragraphs: [], segments: [], runGlyphsPerPara: [] });
 
-    const [justifiedLinesMap, setJustifiedLinesMap] = useState<
-    Record<string, JustifiedLineResult>
-    >({});
-
     const visualLinesRef = useRef<VisualLine[]>([]);
+    const layoutCacheRef = useRef<{ state: unknown; width: number; fontSize: number; lh: number; pt: number; mt: number; lines: VisualLine[] }>({
+        state: null, width: 0, fontSize: 0, lh: 0, pt: 0, mt: 0, lines: [],
+    });
     const canvasSelectionRectRef = useRef<DOMRect | null>(null);
-    const lastJustifyKeyRef = useRef<string>("");
+    const overflowTimerRef = useRef<number | null>(null);
+    const lastOverflowKeyRef = useRef<string>("");
     const isDraggingRef = useRef(false);
     const dragAnchorGlobalRef = useRef(0);
 
@@ -1065,11 +1145,7 @@ export function CanvasRichEditor({
             Promise.all(
                 p.runs.map((run) =>
                 run.text.length > 0
-                ? invoke<GlyphPath[]>("get_shaped_glyph_paths", {
-                    text: run.text,
-                    dir: run.dir,
-                    fontKey: run.fontKey,
-                })
+                ? getCachedShape(run.text, run.dir, run.fontKey)
                 : Promise.resolve([])
                 )
             )
@@ -1301,23 +1377,71 @@ export function CanvasRichEditor({
                 }
             }
 
+            // Actions when ALL pages are selected (Ctrl+A)
+            if (allPagesSelectedGlobal) {
+                if (isMod && keyLower === "c") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void navigator.clipboard?.writeText(getFullDocumentText());
+                    return;
+                }
+                if (isMod && keyLower === "x") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void navigator.clipboard?.writeText(getFullDocumentText());
+                    clearAllDocumentPages();
+                    return;
+                }
+                if (e.key === "Backspace" || e.key === "Delete") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    clearAllDocumentPages();
+                    return;
+                }
+                if (
+                    e.key === "Escape" ||
+                    e.key === "ArrowLeft" ||
+                    e.key === "ArrowRight" ||
+                    e.key === "ArrowUp" ||
+                    e.key === "ArrowDown"
+                ) {
+                    setAllPagesSelected(false);
+                    if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                    }
+                    return;
+                }
+                if (!isMod && e.key.length === 1) {
+                    clearAllDocumentPages();
+                    return;
+                }
+            }
+
             if (isMod && keyLower === "a") {
                 e.preventDefault();
                 e.stopPropagation();
-                const range = document.createRange();
-                range.selectNodeContents(host);
-                const sel = window.getSelection();
-                sel?.removeAllRanges();
-                sel?.addRange(range);
-                syncSelectionFromDom();
+                if (e.shiftKey) {
+                    // Ctrl+Shift+A: select current page only
+                    setAllPagesSelected(false);
+                    const range = document.createRange();
+                    range.selectNodeContents(host);
+                    const sel = window.getSelection();
+                    sel?.removeAllRanges();
+                    sel?.addRange(range);
+                    syncSelectionFromDom();
+                } else {
+                    // Ctrl+A: select ALL pages
+                    setAllPagesSelected(true);
+                }
                 return;
             }
 
-            if (isMod && (keyLower === "b" || keyLower === "i" || keyLower === "u")) {
+            if (isMod && ((keyLower === "b" || e.code === "KeyB") || (keyLower === "i" || e.code === "KeyI") || (keyLower === "u" || e.code === "KeyU"))) {
                 e.preventDefault();
                 e.stopPropagation();
                 const cmd =
-                keyLower === "b" ? "bold" : keyLower === "i" ? "italic" : "underline";
+                (keyLower === "b" || e.code === "KeyB") ? "bold" : (keyLower === "i" || e.code === "KeyI") ? "italic" : "underline";
                 const sel = window.getSelection();
                 if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
                     applyFormat(cmd);
@@ -1338,7 +1462,28 @@ export function CanvasRichEditor({
                 return;
             }
 
-            if (isMod && keyLower === "z") {
+            // MS Word-style alignment shortcuts (works in both us & pk layouts)
+            if (isMod && !e.shiftKey && !e.altKey && (keyLower === "r" || e.code === "KeyR" || keyLower === "l" || e.code === "KeyL")) {
+                e.preventDefault();
+                e.stopPropagation();
+                const align = (keyLower === "r" || e.code === "KeyR") ? "right" : "left";
+                const docStore = useDoc.getState();
+                const pageId = docStore.pages.find((pg) => pg.frames.some((fr) => fr.id === frameId))?.id;
+                if (allPagesSelectedGlobal) {
+                    for (const pg of docStore.pages) {
+                        for (const fr of pg.frames) {
+                            if (!fr.kind || fr.kind === "text") {
+                                docStore.updateFrame(pg.id, fr.id, { align });
+                            }
+                        }
+                    }
+                } else if (pageId) {
+                    docStore.updateFrame(pageId, frameId, { align });
+                }
+                return;
+            }
+
+            if (isMod && (keyLower === "z" || e.code === "KeyZ")) {
                 e.preventDefault();
                 e.stopPropagation();
                 if (e.shiftKey) useDoc.getState().redo();
@@ -1346,7 +1491,7 @@ export function CanvasRichEditor({
                 return;
             }
 
-            if (isMod && keyLower === "y") {
+            if (isMod && (keyLower === "y" || e.code === "KeyY")) {
                 e.preventDefault();
                 e.stopPropagation();
                 useDoc.getState().redo();
@@ -1404,83 +1549,97 @@ export function CanvasRichEditor({
         const rightEdgeX = size.width - paddingX;
         const effectiveLineHeight = Math.max(lineHeightMult, 1.05) * baseFontSize;
 
-        const allLines: VisualLine[] = [];
-        let currentBaselineY = Math.max(
-            baseFontSize * 0.85,
-            stylePaddingTop + styleMarginTop + ascenderPx
-        );
-
-        shapedState.paragraphs.forEach((para, idx) => {
-            const runGlyphs = shapedState.runGlyphsPerPara[idx] ?? [];
-            const wrapped = wrapParagraphRuns(
-                para,
-                runGlyphs,
-                baseCharStyle,
-                paddingX,
-                maxLineWidth,
-                rightEdgeX,
-                currentBaselineY,
-                effectiveLineHeight
+        const lc = layoutCacheRef.current;
+        let allLines: VisualLine[];
+        if (
+            lc.state === shapedState &&
+            lc.width === size.width &&
+            lc.fontSize === baseFontSize &&
+            lc.lh === effectiveLineHeight &&
+            lc.pt === stylePaddingTop &&
+            lc.mt === styleMarginTop
+        ) {
+            allLines = lc.lines;
+        } else {
+            allLines = [];
+            let currentBaselineY = Math.max(
+                baseFontSize * 0.85,
+                stylePaddingTop + styleMarginTop + ascenderPx
             );
-            allLines.push(...wrapped);
-            currentBaselineY += wrapped.length * effectiveLineHeight;
-        });
+
+            shapedState.paragraphs.forEach((para, idx) => {
+                const runGlyphs = shapedState.runGlyphsPerPara[idx] ?? [];
+                const wrapped = wrapParagraphRuns(
+                    para,
+                    runGlyphs,
+                    baseCharStyle,
+                    paddingX,
+                    maxLineWidth,
+                    rightEdgeX,
+                    currentBaselineY,
+                    effectiveLineHeight
+                );
+                allLines.push(...wrapped);
+                for (const wl of wrapped) {
+                    const lineMaxFs = wl.glyphs.reduce(
+                        (mx, g) => Math.max(mx, g.style.fontSize),
+                        para.effectiveFontSize || baseFontSize
+                    );
+                    wl.baselineY = currentBaselineY;
+                    currentBaselineY += Math.max(lineHeightMult, 1.05) * lineMaxFs;
+                }
+            });
+
+            layoutCacheRef.current = {
+                state: shapedState,
+                width: size.width,
+                fontSize: baseFontSize,
+                lh: effectiveLineHeight,
+                pt: stylePaddingTop,
+                mt: styleMarginTop,
+                lines: allLines,
+            };
+        }
 
         visualLinesRef.current = allLines;
-        // Justify/Kashida: invoke AFTER visualLinesRef is fresh (avoids timing bug
-        // where a separate useEffect ran before the draw effect updated the ref).
-        if (kashida) {
-            const paraLineCount = new Map<number, number>();
-            for (const l of allLines) {
-                paraLineCount.set(l.paraIndex, (paraLineCount.get(l.paraIndex) ?? 0) + 1);
-            }
-            const targets = allLines.filter(
-                (l) =>
-                l.align === "justify" &&
-                l.dir === "rtl" &&
-                l.linePlainText.trim().length > 0 &&
-                (!l.isLastLineOfPara || (paraLineCount.get(l.paraIndex) ?? 0) === 1)
+
+        // Instant zero-Rust auto-pagination: split at first line passing canvas height
+        if (!readOnly && onOverflow && allLines.length > 1) {
+            const overflowLine = allLines.find(
+                (l, i) => i > 0 && l.baselineY + baseFontSize * 0.45 > size.height
             );
-            const key = targets
-            .map(
-                (l) =>
-                `${l.paraIndex}:${l.lineIndexInPara}:${l.linePlainText}:${l.maxLineWidth}`
-            )
-            .join("|");
-            if (targets.length === 0) {
-                if (Object.keys(justifiedLinesMap).length > 0) {
-                    setJustifiedLinesMap({});
+            if (overflowLine) {
+                const fullText = shapedState.paragraphs.map((p) => p.text).join("\n");
+                const splitAt = Math.max(0, Math.min(overflowLine.startGlobal, fullText.length));
+                const keepText = fullText.slice(0, splitAt).trimEnd();
+                const overflowText = fullText.slice(splitAt).trimStart();
+                const oKey = `${splitAt}:${fullText.length}:${baseFontSize}:${size.height}`;
+                if (keepText && overflowText && oKey !== lastOverflowKeyRef.current) {
+                    lastOverflowKeyRef.current = oKey;
+                    if (overflowTimerRef.current !== null) {
+                        window.clearTimeout(overflowTimerRef.current);
+                    }
+                    overflowTimerRef.current = window.setTimeout(() => {
+                        overflowTimerRef.current = null;
+                        onOverflow(keepText, overflowText);
+                    }, 120);
                 }
-            } else if (key !== lastJustifyKeyRef.current) {
-                lastJustifyKeyRef.current = key;
-                Promise.all(
-                    targets.map((l) =>
-                    invoke<JustifiedLineResult>("justify_line_with_kashida", {
-                        text: l.linePlainText,
-                        dir: l.dir,
-                        fontSize: baseFontSize,
-                        targetWidthPx: l.maxLineWidth,
-                        fontKey,
-                        maxTatweelsPerWord: 4,
-                    }).then((res) => ({
-                        key: `${l.paraIndex}:${l.lineIndexInPara}:${l.linePlainText}`,
-                        res,
-                    }))
-                    )
-                )
-                .then((entries) => {
-                    const map: Record<string, JustifiedLineResult> = {};
-                    for (const e of entries) map[e.key] = e.res;
-                    setJustifiedLinesMap(map);
-                })
-                .catch(() => {});
+            } else {
+                lastOverflowKeyRef.current = "";
+                if (overflowTimerRef.current !== null) {
+                    window.clearTimeout(overflowTimerRef.current);
+                    overflowTimerRef.current = null;
+                }
             }
         }
+        // Justify/Kashida: invoke AFTER visualLinesRef is fresh (avoids timing bug
+        // where a separate useEffect ran before the draw effect updated the ref).
+        // Legacy auto-kashida IPC removed — manual real-time Kashida lives in ParagraphBar.tsx
         const { from, to, head, empty } = selectionRange;
 
         // Pass A: Selection highlight + Canvas DOMRect for SelectionMenu
         let nextDomRect: DOMRect | null = null;
-        if (!empty) {
+        if (allPagesSelected || !empty) {
             let minX = Infinity;
             let maxX = -Infinity;
             let minY = Infinity;
@@ -1493,7 +1652,7 @@ export function CanvasRichEditor({
             for (const line of allLines) {
                 let penX = line.startX;
                 for (const g of line.glyphs) {
-                    if (g.globalPos >= from && g.globalPos < to) {
+                    if (allPagesSelected || (g.globalPos >= from && g.globalPos < to)) {
                         const topY = line.baselineY - g.style.fontSize * 0.9;
                         const boxH = g.style.fontSize * 1.4;
                         ctx.fillRect(penX, topY, g.advancePx, boxH);
@@ -1509,11 +1668,13 @@ export function CanvasRichEditor({
 
             if (minX < Infinity) {
                 const cRect = canvas.getBoundingClientRect();
+                const scaleX = cRect.width > 0 ? cRect.width / size.width : 1;
+                const scaleY = cRect.height > 0 ? cRect.height / size.height : 1;
                 nextDomRect = new DOMRect(
-                    cRect.left + minX,
-                    cRect.top + minY,
-                    Math.max(1, maxX - minX),
-                                          Math.max(1, maxY - minY)
+                    cRect.left + minX * scaleX,
+                    cRect.top + minY * scaleY,
+                    Math.max(1, (maxX - minX) * scaleX),
+                    Math.max(1, (maxY - minY) * scaleY)
                 );
             }
         }
@@ -1528,8 +1689,11 @@ export function CanvasRichEditor({
                 const markerBold =
                 baseCharStyle.bold ||
                 (line.glyphs.length > 0 && line.glyphs.every((g) => g.style.bold));
+                const markerBaseFs =
+                    line.glyphs.reduce((mx, g) => Math.max(mx, g.style?.fontSize || 0), 0) ||
+                    baseFontSize;
                 ctx.font = `${markerBold ? "bold " : ""}${Math.round(
-                    baseFontSize * 0.72
+                    markerBaseFs * 0.95
                 )}px sans-serif`;
                 ctx.textAlign = line.dir === "rtl" ? "left" : "right";
                 const markerX =
@@ -1540,33 +1704,6 @@ export function CanvasRichEditor({
                 ctx.restore();
             }
 
-            const kKey = `${line.paraIndex}:${line.lineIndexInPara}:${line.linePlainText}`;
-            const kashidaOverride = kashida ? justifiedLinesMap[kKey] : undefined;
-
-            if (kashidaOverride && kashidaOverride.strategy === "kashida") {
-                let penX =
-                line.dir === "rtl" ? rightEdgeX - line.maxLineWidth : line.startX;
-                const upm = kashidaOverride.glyphs[0]?.units_per_em || 2048;
-                const kScale = baseFontSize / upm;
-                ctx.fillStyle = baseCharStyle.color;
-
-                for (const kg of kashidaOverride.glyphs) {
-                    const isSp = kg.path_d.length === 0;
-                    const adv =
-                    kg.x_advance * kScale +
-                    (isSp ? kashidaOverride.extra_word_spacing_px : 0);
-                    if (kg.path_d) {
-                        ctx.save();
-                        ctx.translate(penX + kg.x_offset * kScale, line.baselineY - kg.y_offset * kScale);
-                        ctx.scale(kScale, -kScale);
-                        ctx.fill(new Path2D(kg.path_d));
-                        ctx.restore();
-                    }
-                    penX += adv;
-                }
-                continue;
-            }
-
             let penX = line.startX;
             for (const g of line.glyphs) {
                 ctx.fillStyle = g.style.color;
@@ -1575,7 +1712,7 @@ export function CanvasRichEditor({
                 if (g.path_d && g.path_d.length > 0) {
                     const drawX = penX + g.x_offset * g.scale;
                     const drawY = line.baselineY - g.y_offset * g.scale;
-                    const path = new Path2D(g.path_d);
+                    const path = getPath2D(g.path_d);
 
                     ctx.save();
                     ctx.translate(drawX, drawY);
@@ -1610,7 +1747,7 @@ export function CanvasRichEditor({
         }
 
         // Pass C: Blinking caret
-        if (!readOnly && isFocused && caretVisible && empty && allLines.length > 0) {
+        if (!readOnly && isFocused && caretVisible && empty && !allPagesSelected && allLines.length > 0) {
             let targetLine = allLines[allLines.length - 1];
             for (const line of allLines) {
                 // Strict-interior match: at boundary head=line2.startGlobal, line1 must not match
@@ -1652,8 +1789,8 @@ export function CanvasRichEditor({
         }
     }, [
         shapedState,
-        justifiedLinesMap,
         kashida,
+        allPagesSelected,
         selectionRange,
         isFocused,
         caretVisible,
@@ -1672,8 +1809,10 @@ export function CanvasRichEditor({
             if (!canvas || lines.length === 0) return 0;
 
             const rect = canvas.getBoundingClientRect();
-            const clickX = clientX - rect.left;
-            const clickY = clientY - rect.top;
+            const scaleX = rect.width > 0 ? rect.width / size.width : 1;
+            const scaleY = rect.height > 0 ? rect.height / size.height : 1;
+            const clickX = (clientX - rect.left) / scaleX;
+            const clickY = (clientY - rect.top) / scaleY;
 
             let closestLine = lines[0];
             let minDistY = Infinity;
@@ -1706,7 +1845,7 @@ export function CanvasRichEditor({
 
             return targetGlobal;
         },
-        [baseFontSize]
+        [baseFontSize, size.width, size.height]
     );
 
     const setDomSelectionOffsets = useCallback(
@@ -1747,6 +1886,19 @@ export function CanvasRichEditor({
     useEffect(() => {
         const onMove = (e: MouseEvent) => {
             if (!isDraggingRef.current) return;
+            // Smooth auto-scroll when dragging near top/bottom of the document viewport
+            const scroller = canvasRef.current?.closest(".canvas-workspace") as HTMLElement | null;
+            if (scroller) {
+                const sr = scroller.getBoundingClientRect();
+                const edge = 60;
+                if (e.clientY < sr.top + edge) {
+                    const strength = Math.min(1, (sr.top + edge - e.clientY) / edge);
+                    scroller.scrollTop -= Math.ceil(18 * strength);
+                } else if (e.clientY > sr.bottom - edge) {
+                    const strength = Math.min(1, (e.clientY - (sr.bottom - edge)) / edge);
+                    scroller.scrollTop += Math.ceil(18 * strength);
+                }
+            }
             const headGlobal = hitTestCanvas(e.clientX, e.clientY);
             setDomSelectionOffsets(dragAnchorGlobalRef.current, headGlobal);
         };
@@ -1764,11 +1916,53 @@ export function CanvasRichEditor({
     const handleCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
         if (readOnly || e.button === 2) return;
         e.preventDefault();
-        hostRef.current?.focus({ preventScroll: true });
+        const host = hostRef.current;
+        host?.focus({ preventScroll: true });
+
+        setAllPagesSelected(false);
+
+        // Triple-click: select current visual line
+        if (e.detail >= 3) {
+            isDraggingRef.current = false;
+            const canvas = canvasRef.current;
+            const lines = visualLinesRef.current;
+            if (canvas && lines.length > 0) {
+                const rect = canvas.getBoundingClientRect();
+                const scaleY = rect.height > 0 ? rect.height / size.height : 1;
+                const clickY = (e.clientY - rect.top) / scaleY;
+                let closestLine = lines[0];
+                let minDistY = Infinity;
+                for (const line of lines) {
+                    const distY = Math.abs(clickY - (line.baselineY - baseFontSize * 0.25));
+                    if (distY < minDistY) {
+                        minDistY = distY;
+                        closestLine = line;
+                    }
+                }
+                setDomSelectionOffsets(closestLine.startGlobal, closestLine.endGlobal);
+            }
+            return;
+        }
 
         const clickedGlobal = hitTestCanvas(e.clientX, e.clientY);
-        const anchorGlobal = e.shiftKey ? selectionRange.from : clickedGlobal;
 
+        // Double-click: select word under cursor
+        if (e.detail === 2) {
+            isDraggingRef.current = false;
+            const fullText = shapedState.paragraphs.map((p) => p.text).join("\n");
+            let start = Math.max(0, Math.min(clickedGlobal, fullText.length));
+            let end = start;
+            while (start > 0 && !/\s/.test(fullText[start - 1])) start--;
+            while (end < fullText.length && !/\s/.test(fullText[end])) end++;
+            if (start < end) {
+                setDomSelectionOffsets(start, end);
+            } else {
+                setDomSelectionOffsets(clickedGlobal, clickedGlobal);
+            }
+            return;
+        }
+
+        const anchorGlobal = e.shiftKey ? selectionRange.from : clickedGlobal;
         isDraggingRef.current = true;
         dragAnchorGlobalRef.current = anchorGlobal;
         setDomSelectionOffsets(anchorGlobal, clickedGlobal);

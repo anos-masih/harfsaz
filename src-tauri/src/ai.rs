@@ -96,7 +96,7 @@ fn resolve_provider() -> ProviderConfig {
             provider: Provider::Gemini,
             base_url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into(),
             api_key: saved_key.or_else(|| first_env(&["GEMINI_API_KEY", "GOOGLE_API_KEY"])),
-            default_model: model_for("gemini-2.5-flash"),
+            default_model: model_for("gemini-flash-lite-latest"),
         },
         "custom" => ProviderConfig {
             provider: Provider::Custom,
@@ -800,11 +800,14 @@ pub async fn ocr(
                     .into(),
             )
         }
+        Provider::Gemini => {
+            ocr_gemini_native(&cfg, &model_id, &system, &user_text, &b64, &media_type).await?
+        }
         // DeepSeek / Mistral / OpenAI: the OpenAI chat-completions vision shape.
         _ => {
             if is_pdf {
                 return Err(
-                    "PDF OCR needs the Claude (Anthropic) provider. Switch provider in Settings, \
+                    "PDF OCR needs Google Gemini or the Claude (Anthropic) provider. Switch provider in Settings, \
                      or export the page as a PNG/JPEG image first."
                         .into(),
                 );
@@ -994,6 +997,109 @@ async fn ocr_openai(
         .unwrap_or(0) as u32;
     let output_tokens = usage
         .and_then(|u| u.get("completion_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(|| estimate_tokens(&text) as u64) as u32;
+
+    Ok(LlmResult { text, input_tokens, output_tokens })
+}
+
+
+/// Native Gemini `generateContent` OCR request — handles both images and PDFs
+/// via `inline_data` (Gemini reads PDFs natively, unlike the OpenAI-compat layer).
+async fn ocr_gemini_native(
+    cfg: &ProviderConfig,
+    model: &str,
+    system: &str,
+    user_text: &str,
+    b64: &str,
+    media_type: &str,
+) -> Result<LlmResult, String> {
+    let api_key = cfg
+        .api_key
+        .clone()
+        .ok_or_else(|| "No API key set for Google Gemini. Add one in Settings.".to_string())?;
+
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+        model
+    );
+    let body = serde_json::json!({
+        "system_instruction": { "parts": [{ "text": system }] },
+        "contents": [{
+            "role": "user",
+            "parts": [
+                { "inline_data": { "mime_type": media_type, "data": b64 } },
+                { "text": user_text }
+            ]
+        }],
+        "generationConfig": { "maxOutputTokens": 8192 }
+    });
+
+    let resp = ocr_client()?
+        .post(&url)
+        .header("x-goog-api-key", api_key)
+        .header("content-type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Request to Gemini failed: {e}"))?;
+
+    let status = resp.status();
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Could not parse Gemini response: {e}"))?;
+
+    if !status.is_success() {
+        let msg = json
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .unwrap_or("unknown error");
+        return Err(format!("Gemini API error ({status}): {msg}"));
+    }
+
+    if let Some(reason) = json
+        .pointer("/promptFeedback/blockReason")
+        .and_then(|s| s.as_str())
+    {
+        return Err(format!("The model blocked that attachment ({reason})."));
+    }
+
+    if let Some(reason) = json
+        .pointer("/candidates/0/finishReason")
+        .and_then(|s| s.as_str())
+    {
+        if reason == "MAX_TOKENS" {
+            return Err(
+                "The scan exceeded the output limit. Scan fewer pages or crop the image and retry."
+                    .into(),
+            );
+        }
+        if reason == "SAFETY" || reason == "RECITATION" || reason == "PROHIBITED_CONTENT" {
+            return Err("The model declined to transcribe that attachment.".into());
+        }
+    }
+
+    let text = json
+        .pointer("/candidates/0/content/parts")
+        .and_then(|p| p.as_array())
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default();
+
+    let usage = json.get("usageMetadata");
+    let input_tokens = usage
+        .and_then(|u| u.get("promptTokenCount"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let output_tokens = usage
+        .and_then(|u| u.get("candidatesTokenCount"))
         .and_then(|v| v.as_u64())
         .unwrap_or_else(|| estimate_tokens(&text) as u64) as u32;
 
